@@ -4,8 +4,8 @@ The ``skill`` rows for built-ins are seeded by the
 ``skill_built_in_id_discriminator`` migration — migrations are the source
 of truth and there is no boot-time seeder. These tests cover the runtime
 behaviors that depend on those rows plus the codified ``BUILT_IN_SKILLS``:
-availability gating, admin-immutability, the non-unique
-``built_in_skill_id``, and the XOR schema invariant. Rows are inserted
+availability gating, admin-immutability and the non-unique
+``built_in_skill_id``. Rows are inserted
 directly via ``make_built_in_skill_row`` so each test is self-contained
 and order-independent."""
 
@@ -16,19 +16,25 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from onyx.db.models import Skill
-from onyx.db.models import User
-from onyx.db.skill import fetch_skill
-from onyx.db.skill import list_skills
-from onyx.db.skill import SkillAccessPolicy
-from onyx.skills.built_in import BUILT_IN_SKILLS
-from onyx.skills.built_in import BuiltInSkillDefinition
-from tests.external_dependency_unit.craft.db_helpers import make_built_in_skill_row
-from tests.external_dependency_unit.craft.db_helpers import make_skill
+from onyx.db.models import Skill, User
+from onyx.db.skill import (
+    fetch_editable_skill,
+    fetch_skill,
+    list_runtime_skills_for_user,
+    list_skills,
+)
+from onyx.skills.built_in import (
+    BUILT_IN_SKILLS,
+    EXTERNAL_APP_SKILL_ID_TO_APP_TYPE,
+    BuiltInSkillDefinition,
+)
+from tests.external_dependency_unit.craft.db_helpers import (
+    make_built_in_skill_row,
+    make_skill,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -47,14 +53,14 @@ def _isolate_built_in_skill_rows(
 
 def _seed_canonical(db_session: Session) -> None:
     """Insert one default row per codified built-in, mirroring what the
-    migration seeds (slug == built_in_skill_id, public, enabled)."""
+    migration seeds (name == built_in_skill_id, public, enabled)."""
     for built_in_skill_id in BUILT_IN_SKILLS:
         make_built_in_skill_row(db_session, built_in_skill_id=built_in_skill_id)
     db_session.commit()
 
 
 def _row(db_session: Session, built_in_skill_id: str) -> Skill:
-    row = db_session.scalar(select(Skill).where(Skill.slug == built_in_skill_id))
+    row = db_session.scalar(select(Skill).where(Skill.name == built_in_skill_id))
     assert row is not None, f"expected built-in row for {built_in_skill_id}"
     return row
 
@@ -83,10 +89,10 @@ class TestAvailabilityGate:
         visible = {
             s.built_in_skill_id
             for s in list_skills(
-                policy=SkillAccessPolicy.VIEW,
                 user=test_user,
                 db_session=db_session,
             )
+            if isinstance(s, Skill)
         }
         assert gated_id not in visible
 
@@ -100,18 +106,19 @@ class TestAvailabilityGate:
         visible_built_ins = {
             s.built_in_skill_id
             for s in list_skills(
-                policy=SkillAccessPolicy.VIEW,
                 user=test_user,
                 db_session=db_session,
             )
-            if s.built_in_skill_id is not None
+            if isinstance(s, Skill)
         }
         # Some built-ins gate on environment availability (e.g. image-generation
         # needs a configured provider); only those available here must be visible.
+        # An app built-in shows only to a user who runs a plugin of its preset.
         available_built_ins = {
             built_in_skill_id
             for built_in_skill_id, definition in BUILT_IN_SKILLS.items()
             if definition.is_available(db_session)
+            and built_in_skill_id not in EXTERNAL_APP_SKILL_ID_TO_APP_TYPE
         }
         assert available_built_ins <= visible_built_ins
 
@@ -126,8 +133,7 @@ class TestAvailabilityGate:
         monkeypatch.setattr("onyx.skills.built_in.ENABLE_BROWSER", False)
         off = {
             s.built_in_skill_id
-            for s in list_skills(
-                policy=SkillAccessPolicy.USE,
+            for s in list_runtime_skills_for_user(
                 user=test_user,
                 db_session=db_session,
             )
@@ -137,8 +143,7 @@ class TestAvailabilityGate:
         monkeypatch.setattr("onyx.skills.built_in.ENABLE_BROWSER", True)
         on = {
             s.built_in_skill_id
-            for s in list_skills(
-                policy=SkillAccessPolicy.USE,
+            for s in list_runtime_skills_for_user(
                 user=test_user,
                 db_session=db_session,
             )
@@ -168,7 +173,6 @@ class TestAvailabilityGate:
         assert (
             fetch_skill(
                 row.id,
-                policy=SkillAccessPolicy.VIEW,
                 user=test_user,
                 db_session=db_session,
             )
@@ -188,9 +192,8 @@ class TestBuiltInIsImmutable:
         db_session.commit()
 
         assert (
-            fetch_skill(
+            fetch_editable_skill(
                 row.id,
-                policy=SkillAccessPolicy.EDIT,
                 user=test_user,
                 db_session=db_session,
             )
@@ -202,13 +205,15 @@ class TestBuiltInIsImmutable:
         db_session: Session,
         test_user: User,
     ) -> None:
-        custom = make_skill(db_session, slug=f"custom-{uuid4().hex[:8]}")
-        custom.author_user_id = test_user.id
+        custom = make_skill(
+            db_session,
+            name=f"custom-{uuid4().hex[:8]}",
+            author_user_id=test_user.id,
+        )
         db_session.commit()
 
-        skill = fetch_skill(
+        skill = fetch_editable_skill(
             custom.id,
-            policy=SkillAccessPolicy.EDIT,
             user=test_user,
             db_session=db_session,
         )
@@ -221,15 +226,12 @@ class TestNonUniqueBuiltInId:
         self, db_session: Session
     ) -> None:
         """``built_in_skill_id`` is not unique — a single built-in can
-        back multiple rows (different slugs / sharing scopes). Slug
-        remains the natural unique key."""
+        back multiple rows with different canonical names."""
         make_built_in_skill_row(db_session, built_in_skill_id="pptx")
         make_built_in_skill_row(
             db_session,
             built_in_skill_id="pptx",
-            slug="pptx-team-a",
-            name="pptx (team A)",
-            is_public=False,
+            name="pptx-team-a",
         )
         db_session.commit()
 
@@ -237,18 +239,10 @@ class TestNonUniqueBuiltInId:
             db_session.scalars(select(Skill).where(Skill.built_in_skill_id == "pptx"))
         )
         assert len(matches) == 2
-        assert {s.slug for s in matches} == {"pptx", "pptx-team-a"}
+        assert {s.name for s in matches} == {"pptx", "pptx-team-a"}
 
 
-class TestSchemaInvariant:
-    def test_built_in_row_has_null_bundle_fields(self, db_session: Session) -> None:
-        """``ck_skill_definition_source`` enforces XOR — built-in rows
-        keep ``bundle_file_id`` NULL, custom rows keep it set."""
-        row = make_built_in_skill_row(db_session, built_in_skill_id="company-search")
-        db_session.commit()
-        assert row.bundle_file_id is None
-        assert row.bundle_sha256 is None
-
+class TestBuiltInSourceDirectory:
     def test_source_dir_resolves_under_skills_template_path(self) -> None:
         for definition in BUILT_IN_SKILLS.values():
             assert isinstance(definition.source_dir, Path)

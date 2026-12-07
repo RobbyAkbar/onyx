@@ -1,14 +1,14 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from onyx.image_gen.exceptions import ImageGenerationNotConfiguredError
-from onyx.image_gen.generation import generate_images_with_default_config
-from onyx.image_gen.generation import is_image_generation_configured
-from onyx.image_gen.interfaces import ImageShape
-from onyx.image_gen.interfaces import ReferenceImage
+from onyx.image_gen.generation import (
+    generate_images_with_default_config,
+    is_image_generation_configured,
+)
+from onyx.image_gen.interfaces import ImageShape, ReferenceImage
 
 _HELPER = "onyx.image_gen.generation"
 
@@ -30,7 +30,9 @@ def _fake_config(model_name: str, provider: str = "openai") -> SimpleNamespace:
         custom_config=None,
     )
     model_configuration = SimpleNamespace(name=model_name, llm_provider=llm_provider)
-    return SimpleNamespace(model_configuration=model_configuration)
+    return SimpleNamespace(
+        model_configuration=model_configuration, llm_provider_owned=True
+    )
 
 
 def _img_item(b64: str, revised: str | None = None) -> MagicMock:

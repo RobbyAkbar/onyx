@@ -145,4 +145,64 @@ describe("processRawChatHistory", () => {
     );
     expect(tree.get(1)!.packets).toEqual([]);
   });
+
+  it("carries processing_duration_seconds through so the timeline can label it", () => {
+    const tree = processRawChatHistory(
+      [
+        bm({
+          message_id: 1,
+          message_type: "assistant",
+          parent_message: null,
+          processing_duration_seconds: 7.5,
+        }),
+        bm({ message_id: 2, message_type: "assistant", parent_message: 1 }),
+      ],
+      [],
+    );
+    expect(tree.get(1)!.processingDurationSeconds).toBe(7.5);
+    // Absent on older rows; the header then falls back to "Thought for some time".
+    expect(tree.get(2)!.processingDurationSeconds).toBeUndefined();
+  });
+
+  it("leaves streamingStartedAt unset on hydrated turns", () => {
+    const tree = processRawChatHistory(
+      [bm({ message_id: 1, message_type: "assistant", parent_message: null })],
+      [],
+    );
+    expect(tree.get(1)!.streamingStartedAt).toBeUndefined();
+  });
+  it("keeps an automatic follow-up's hidden question out of assistant packets", () => {
+    const tree = processRawChatHistory(
+      [
+        {
+          ...bm({ message_id: 1, message_type: "user", parent_message: null }),
+          latest_child_message: 2,
+        },
+        {
+          ...bm({
+            message_id: 2,
+            message_type: "assistant",
+            parent_message: 1,
+          }),
+          latest_child_message: 3,
+        },
+        {
+          ...bm({
+            message_id: 3,
+            message_type: "agent_results",
+            parent_message: 2,
+          }),
+          latest_child_message: 4,
+        },
+        bm({ message_id: 4, message_type: "assistant", parent_message: 3 }),
+      ],
+      [[packet("a0")], [packet("follow-up")]],
+    );
+
+    expect(tree.get(3)!.type).toBe("agent_results");
+    expect(tree.get(3)!.packets).toEqual([]);
+    expect((tree.get(4)!.packets[0]!.obj as MessageDelta).content).toBe(
+      "follow-up",
+    );
+  });
 });

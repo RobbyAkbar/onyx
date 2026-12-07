@@ -3,21 +3,20 @@
 
 import threading
 import time
-from uuid import UUID
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from onyx.cache.factory import get_cache_backend
 from onyx.db.enums import ApprovalDecision
-from onyx.sandbox_proxy.approval_cache import _wake_key
-from onyx.sandbox_proxy.approval_cache import announce_approval
-from onyx.sandbox_proxy.approval_cache import announce_key
-from onyx.sandbox_proxy.approval_cache import cache_session_grant_actions
-from onyx.sandbox_proxy.approval_cache import cached_session_grants_cover
-from onyx.sandbox_proxy.approval_cache import pop_announcement
-from onyx.sandbox_proxy.approval_cache import send_wake
-from onyx.sandbox_proxy.approval_cache import wait_for_wake
+from onyx.sandbox_proxy.approval_cache import (
+    _wake_key,
+    announce_approval,
+    announce_key,
+    pop_announcement,
+    send_wake,
+    wait_for_wake,
+)
 from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 
 # ---------------------------------------------------------------------------
@@ -112,52 +111,6 @@ def test_send_wake_applies_ttl() -> None:
     remaining = cache.ttl(_wake_key(approval_id))
 
     assert 0 < remaining <= 30
-
-
-# ---------------------------------------------------------------------------
-# Session grants
-# ---------------------------------------------------------------------------
-
-
-def test_cached_session_grants_cover_requires_every_action() -> None:
-    cache = get_cache_backend(tenant_id=POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
-    session_id = uuid4()
-    approval_id = uuid4()
-    external_app_id = 42
-
-    assert not cached_session_grants_cover(
-        session_id=session_id,
-        external_app_id=external_app_id,
-        action_types=["slack.chat.post"],
-        cache=cache,
-    )
-
-    cache_session_grant_actions(
-        session_id=session_id,
-        external_app_id=external_app_id,
-        action_types=["slack.chat.post"],
-        source_approval_id=approval_id,
-        cache=cache,
-    )
-
-    assert cached_session_grants_cover(
-        session_id=session_id,
-        external_app_id=external_app_id,
-        action_types=["slack.chat.post"],
-        cache=cache,
-    )
-    assert not cached_session_grants_cover(
-        session_id=session_id,
-        external_app_id=external_app_id,
-        action_types=["slack.chat.post", "slack.files.upload"],
-        cache=cache,
-    )
-    assert not cached_session_grants_cover(
-        session_id=session_id,
-        external_app_id=external_app_id + 1,
-        action_types=["slack.chat.post"],
-        cache=cache,
-    )
 
 
 # ---------------------------------------------------------------------------

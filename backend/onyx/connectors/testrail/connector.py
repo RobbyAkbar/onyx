@@ -1,32 +1,40 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import datetime
-from datetime import timezone
-from typing import Any
-from typing import ClassVar
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Any, ClassVar, Optional
 
 import requests
 from bs4 import BeautifulSoup
 
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
-from onyx.configs.app_configs import REQUEST_TIMEOUT_SECONDS
+from onyx.configs.app_configs import INDEX_BATCH_SIZE, REQUEST_TIMEOUT_SECONDS
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.exceptions import CredentialExpiredError
-from onyx.connectors.exceptions import InsufficientPermissionsError
-from onyx.connectors.exceptions import UnexpectedValidationError
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import TextSection
+from onyx.connectors.exceptions import (
+    CredentialExpiredError,
+    InsufficientPermissionsError,
+    UnexpectedValidationError,
+)
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
+from onyx.connectors.testrail.config import (
+    DEFAULT_MAX_PAGES,
+    DEFAULT_SKIP_DOC_ABSOLUTE_CHARS,
+)
 from onyx.file_processing.html_utils import format_document_soup
 from onyx.utils.logger import setup_logger
 from onyx.utils.text_processing import remove_markdown_image_references
+from onyx.utils.url import SSRFException
 
 logger = setup_logger()
 
@@ -64,6 +72,7 @@ class TestRailConnector(LoadConnector, PollConnector):
         self.base_url: str | None = None
         self.username: str | None = None
         self.api_key: str | None = None
+        self.session: requests.Session | None = None
         self.batch_size = batch_size
         parsed_project_ids: list[int] | None
 
@@ -91,12 +100,14 @@ class TestRailConnector(LoadConnector, PollConnector):
             else 250
         )
         self.max_pages = (
-            int(max_pages) if max_pages and str(max_pages).strip() else 10000
+            int(max_pages)
+            if max_pages and str(max_pages).strip()
+            else DEFAULT_MAX_PAGES
         )
         self.skip_doc_absolute_chars = (
             int(skip_doc_absolute_chars)
             if skip_doc_absolute_chars and str(skip_doc_absolute_chars).strip()
-            else 200000
+            else DEFAULT_SKIP_DOC_ABSOLUTE_CHARS
         )
 
         # Cache for field labels and value mappings - will be populated on first use
@@ -135,6 +146,7 @@ class TestRailConnector(LoadConnector, PollConnector):
         self.base_url = str(credentials["testrail_base_url"]).rstrip("/")
         self.username = str(credentials["testrail_username"])  # email or username
         self.api_key = str(credentials["testrail_api_key"])  # API key (password)
+        self.session = connector_http_session()
         return None
 
     def validate_connector_settings(self) -> None:
@@ -145,13 +157,18 @@ class TestRailConnector(LoadConnector, PollConnector):
 
     # ---- API helpers ----
     def _api_get(self, endpoint: str, params: Optional[dict[str, Any]] = None) -> Any:
-        if not self.base_url or not self.username or not self.api_key:
+        if (
+            not self.base_url
+            or not self.username
+            or not self.api_key
+            or self.session is None
+        ):
             raise ConnectorMissingCredentialError("testrail")
 
         # TestRail API base is typically /index.php?/api/v2/<endpoint>
         url = f"{self.base_url}/index.php?/api/v2/{endpoint}"
         try:
-            response = requests.get(
+            response = self.session.get(
                 url,
                 auth=(self.username, self.api_key),
                 params=params,
@@ -159,7 +176,11 @@ class TestRailConnector(LoadConnector, PollConnector):
             )
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if getattr(e, "response", None) else None
+            status = (
+                e.response.status_code
+                if getattr(e, "response", None)  # ods: ignore[getattr]
+                else None
+            )
             if status == 401:
                 raise CredentialExpiredError(
                     "Invalid or expired TestRail credentials (HTTP 401)."
@@ -204,6 +225,8 @@ class TestRailConnector(LoadConnector, PollConnector):
         try:
             fields = self._api_get("get_case_fields")
             return fields if isinstance(fields, list) else []
+        except SSRFException:
+            raise
         except Exception as e:
             logger.warning("Failed to fetch case fields from TestRail: %s", e)
             return []
@@ -262,6 +285,8 @@ class TestRailConnector(LoadConnector, PollConnector):
                                 items_str
                             )
 
+        except SSRFException:
+            raise
         except Exception as e:
             logger.warning("Failed to build field maps from TestRail: %s", e)
 
@@ -549,9 +574,11 @@ class TestRailConnector(LoadConnector, PollConnector):
 
 
 if __name__ == "__main__":
-    from onyx.configs.app_configs import TESTRAIL_API_KEY
-    from onyx.configs.app_configs import TESTRAIL_BASE_URL
-    from onyx.configs.app_configs import TESTRAIL_USERNAME
+    from onyx.configs.app_configs import (
+        TESTRAIL_API_KEY,
+        TESTRAIL_BASE_URL,
+        TESTRAIL_USERNAME,
+    )
 
     connector = TestRailConnector()
 

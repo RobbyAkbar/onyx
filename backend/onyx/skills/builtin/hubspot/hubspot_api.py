@@ -20,7 +20,7 @@ from typing import Any
 _BASE = "https://api.hubapi.com"
 _DEFAULT_LIMIT = 100
 _PAGE_SIZE = 100
-_HTTP_TIMEOUT_SECONDS = 180
+_HTTP_TIMEOUT_SECONDS = 200
 _METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 
 # CRM object types this helper supports (path segment under /crm/v3/objects).
@@ -68,7 +68,7 @@ def _object_arg(value: str) -> str:
 
 
 def _props(a: argparse.Namespace, obj: str) -> list[str]:
-    if getattr(a, "properties", None):
+    if getattr(a, "properties", None):  # ods: ignore[getattr]
         return [p.strip() for p in a.properties.split(",") if p.strip()]
     return _DEFAULT_PROPERTIES.get(obj, [])
 

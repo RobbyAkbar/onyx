@@ -1,39 +1,188 @@
-from sqlalchemy import delete
-from sqlalchemy import or_
-from sqlalchemy import select
-from sqlalchemy import update
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import load_only
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm import Session
+from enum import Enum, auto
 
-from onyx.auth.schemas import UserRole
-from onyx.db.enums import LLMModelFlowType
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import ColumnElement, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session, load_only, selectinload
+
+from onyx.auth.permissions import Permission, has_global_permission
+from onyx.db.enums import (
+    IndexModelStatus,
+    LLMModelFlowType,
+    LLMProviderPurpose,
+    ModelRole,
+)
+from onyx.db.image_generation import (
+    fetch_default_image_model_configuration_id,
+    get_image_generation_configs_for_provider,
+    link_image_generation_model__no_commit,
+    linked_image_provider_id,
+    rename_image_generation_model__no_commit,
+    set_default_image_model__no_commit,
+    unlink_image_generation_model__no_commit,
+)
+from onyx.db.model_configuration import (
+    fetch_model_configuration_by_provider_id_and_name,
+)
 from onyx.db.models import CloudEmbeddingProvider as CloudEmbeddingProviderModel
-from onyx.db.models import DocumentSet
-from onyx.db.models import ImageGenerationConfig
-from onyx.db.models import LLMModelFlow
+from onyx.db.models import (
+    DocumentSet,
+    ImageGenerationConfig,
+    LLMModelFlow,
+    LLMProvider__Persona,
+    LLMProvider__UserGroup,
+    ModelConfiguration,
+    ModelCostOverride,
+    ModelRoleAssignment,
+    Persona,
+    SearchSettings,
+    User,
+    User__UserGroup,
+    UserGroup,
+    UserPreferences,
+)
 from onyx.db.models import LLMProvider as LLMProviderModel
-from onyx.db.models import LLMProvider__Persona
-from onyx.db.models import LLMProvider__UserGroup
-from onyx.db.models import ModelConfiguration
-from onyx.db.models import Persona
-from onyx.db.models import SearchSettings
 from onyx.db.models import Tool as ToolModel
-from onyx.db.models import User
-from onyx.db.models import User__UserGroup
-from onyx.db.models import UserGroup
+from onyx.db.persona import get_raw_personas_for_user
+from onyx.db.user_group import assert_not_shared_with_default_group
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
+from onyx.llm.constants import (
+    LLM_PROVIDER_MODEL_PAGE_SIZE,
+    SOURCE_API_CONTEXT_LIMIT_PROVIDERS,
+    LlmProviderNames,
+)
+from onyx.llm.model_capabilities import get_max_input_tokens
+from onyx.llm.model_catalog import (
+    model_supports_chat,
+    model_supports_decisions,
+    model_supports_stt,
+    model_supports_tts,
+    provider_supports_voice_direction,
+    voice_catalog_model,
+    voice_models_for_provider,
+)
+from onyx.llm.models import ReasoningEffort
 from onyx.llm.utils import model_supports_image_input
-from onyx.llm.well_known_providers.auto_update_models import LLMRecommendations
-from onyx.server.manage.embedding.models import CloudEmbeddingProvider
-from onyx.server.manage.embedding.models import CloudEmbeddingProviderCreationRequest
-from onyx.server.manage.llm.models import LLMProviderUpsertRequest
-from onyx.server.manage.llm.models import LLMProviderView
-from onyx.server.manage.llm.models import SyncModelEntry
+from onyx.natural_language_processing.embedding_auth import build_embedding_auth
+from onyx.server.manage.embedding.models import (
+    CloudEmbeddingProvider,
+    CloudEmbeddingProviderCreationRequest,
+)
+from onyx.server.manage.llm.models import (
+    DecisionProviderUpsertRequest,
+    DefaultModel,
+    ImageModelRequest,
+    LLMProviderUpsertRequest,
+    LLMProviderView,
+    SyncModelEntry,
+    ensure_default_within_max,
+)
+from onyx.utils.encryption import is_masked_credential, mask_string
 from onyx.utils.logger import setup_logger
+from onyx.utils.sensitive import SensitiveValue
 from shared_configs.enums import EmbeddingProvider
 
 logger = setup_logger()
+
+# The capabilities a role's model needs: any one of the sets.
+ROLE_REQUIREMENTS: dict[ModelRole, tuple[frozenset[LLMModelFlowType], ...]] = {
+    ModelRole.CHAT: (frozenset({LLMModelFlowType.CHAT}),),
+    ModelRole.IMAGE_PROCESSING: (
+        frozenset({LLMModelFlowType.CHAT, LLMModelFlowType.VISION}),
+    ),
+    ModelRole.CHAT_NAMING: (frozenset({LLMModelFlowType.CHAT}),),
+    ModelRole.SEARCH_SELECTION: (frozenset({LLMModelFlowType.CHAT}),),
+    ModelRole.IMAGE_GENERATION: (frozenset({LLMModelFlowType.IMAGE_GENERATION}),),
+    ModelRole.STT: (frozenset({LLMModelFlowType.STT}),),
+    ModelRole.TTS: (frozenset({LLMModelFlowType.TTS}),),
+}
+
+# Roles that only a selected (visible) model may hold, so holding one makes the
+# model visible and a save cannot hide it: the chat-side roles users pick from
+# model lists, and the voice roles, whose models are selected per provider.
+# The others run in the background or are image models.
+_VISIBLE_ROLES = frozenset(
+    {ModelRole.CHAT, ModelRole.IMAGE_PROCESSING, ModelRole.STT, ModelRole.TTS}
+)
+
+
+# Speech to text and text to speech. Models with only these never show as
+# chat models, and catalog syncs never remove or hide them: they are not in
+# the chat catalog.
+VOICE_FLOW_TYPES: tuple[LLMModelFlowType, ...] = (
+    LLMModelFlowType.STT,
+    LLMModelFlowType.TTS,
+)
+
+# The capabilities a row's models may carry, by the row's purpose. A row
+# serves one section of AI Providers, so no model mixes these sets.
+PURPOSE_FLOW_TYPES: dict[LLMProviderPurpose, frozenset[LLMModelFlowType]] = {
+    LLMProviderPurpose.CHAT: frozenset(
+        {
+            LLMModelFlowType.CHAT,
+            LLMModelFlowType.VISION,
+            LLMModelFlowType.REASONING,
+            LLMModelFlowType.IMAGE_GENERATION,
+        }
+    ),
+    LLMProviderPurpose.DECISION: frozenset({LLMModelFlowType.DECISION}),
+    LLMProviderPurpose.VOICE: frozenset(VOICE_FLOW_TYPES),
+}
+
+# The purposes each provider type can serve. Types not listed serve chat only.
+_TYPE_PURPOSES: dict[str, tuple[LLMProviderPurpose, ...]] = {
+    LlmProviderNames.TYPESAFE.value: (LLMProviderPurpose.DECISION,),
+    LlmProviderNames.ZOOM_AI.value: (
+        LLMProviderPurpose.DECISION,
+        LLMProviderPurpose.VOICE,
+    ),
+    LlmProviderNames.AZURE_SPEECH.value: (LLMProviderPurpose.VOICE,),
+    LlmProviderNames.ELEVENLABS.value: (LLMProviderPurpose.VOICE,),
+    LlmProviderNames.OPENAI.value: (
+        LLMProviderPurpose.CHAT,
+        LLMProviderPurpose.DECISION,
+        LLMProviderPurpose.VOICE,
+    ),
+    LlmProviderNames.OPENROUTER.value: (
+        LLMProviderPurpose.CHAT,
+        LLMProviderPurpose.DECISION,
+    ),
+    LlmProviderNames.VERCEL_AI_GATEWAY.value: (
+        LLMProviderPurpose.CHAT,
+        LLMProviderPurpose.DECISION,
+    ),
+}
+
+
+def provider_purposes(provider_type: str) -> tuple[LLMProviderPurpose, ...]:
+    """The sections a provider type can serve, chat first when it can."""
+    return _TYPE_PURPOSES.get(provider_type, (LLMProviderPurpose.CHAT,))
+
+
+def model_has_voice_flow() -> ColumnElement[bool]:
+    """A model_configuration with an STT or TTS capability."""
+    return ModelConfiguration.llm_model_flows.any(
+        LLMModelFlow.llm_model_flow_type.in_(VOICE_FLOW_TYPES)
+    )
+
+
+def voice_provider_clause() -> ColumnElement[bool]:
+    """A voice row, which LLM listings leave out."""
+    return LLMProviderModel.purpose == LLMProviderPurpose.VOICE
+
+
+def chat_provider_clause() -> ColumnElement[bool]:
+    """A chat row: the only rows that a lookup by provider type for an LLM
+    call may return."""
+    return LLMProviderModel.purpose == LLMProviderPurpose.CHAT
+
+
+def model_can_hold_role(
+    flows: set[LLMModelFlowType] | frozenset[LLMModelFlowType], role: ModelRole
+) -> bool:
+    """Whether a model with these capabilities can service `role`."""
+    return any(required <= flows for required in ROLE_REQUIREMENTS[role])
 
 
 def update_group_llm_provider_relationships__no_commit(
@@ -41,6 +190,8 @@ def update_group_llm_provider_relationships__no_commit(
     group_ids: list[int] | None,
     db_session: Session,
 ) -> None:
+    assert_not_shared_with_default_group(db_session, group_ids or [])
+
     # Delete existing relationships
     db_session.query(LLMProvider__UserGroup).filter(
         LLMProvider__UserGroup.llm_provider_id == llm_provider_id
@@ -106,7 +257,7 @@ def can_user_access_llm_provider(
     provider: LLMProviderModel,
     user_group_ids: set[int],
     persona: Persona | None,
-    is_admin: bool = False,
+    can_manage_llms: bool = False,
 ) -> bool:
     """Check if a user may use an LLM provider.
 
@@ -114,23 +265,23 @@ def can_user_access_llm_provider(
         provider: The LLM provider to check access for
         user_group_ids: Set of user group IDs the user belongs to
         persona: The persona being used (if any)
-        is_admin: If True, bypass user group restrictions but still respect persona restrictions
+        can_manage_llms: If True, bypass user group restrictions but still respect persona restrictions
 
     Access logic:
     - is_public controls USER access (group bypass): when True, all users can access
       regardless of group membership. When False, user must be in a whitelisted group
-      (or be admin).
+      (or hold MANAGE_LLMS).
     - Persona restrictions are ALWAYS enforced when set, regardless of is_public.
-      This allows admins to make a provider available to all users while still
-      restricting which personas (assistants) can use it.
+      This allows MANAGE_LLMS holders to make a provider available to all users
+      while still restricting which personas (assistants) can use it.
 
     Decision matrix:
     1. is_public=True, no personas set → everyone has access
     2. is_public=True, personas set → all users, but only whitelisted personas
-    3. is_public=False, groups+personas set → must satisfy BOTH (admins bypass groups)
-    4. is_public=False, only groups set → must be in group (admins bypass)
+    3. is_public=False, groups+personas set → must satisfy BOTH (MANAGE_LLMS bypasses groups)
+    4. is_public=False, only groups set → must be in group (MANAGE_LLMS bypasses)
     5. is_public=False, only personas set → must use whitelisted persona
-    6. is_public=False, neither set → admin-only (locked)
+    6. is_public=False, neither set → MANAGE_LLMS-only (locked)
     """
     provider_group_ids = {g.id for g in (provider.groups or [])}
     provider_persona_ids = {p.id for p in (provider.personas or [])}
@@ -145,10 +296,30 @@ def can_user_access_llm_provider(
         return True
 
     if has_groups:
-        return is_admin or bool(user_group_ids & provider_group_ids)
+        return can_manage_llms or bool(user_group_ids & provider_group_ids)
 
-    # No groups: either persona-whitelisted (already passed) or admin-only if locked
-    return has_personas or is_admin
+    # No groups: either persona-whitelisted (already passed) or MANAGE_LLMS-only if locked
+    return has_personas or can_manage_llms
+
+
+def can_user_generate_images(
+    db_session: Session,
+    user: User,
+    persona_id: int | None,
+    config: ImageGenerationConfig | None,
+) -> bool:
+    """Whether the user, in this agent (none outside one), may use the image
+    model behind `config`: its LLM provider's groups and agents apply, as for
+    chat. Callers pass the config they will generate with, so the check and
+    the generation use the same model."""
+    if config is None or config.model_configuration is None:
+        return False
+    return can_user_access_llm_provider(
+        config.model_configuration.llm_provider,
+        fetch_user_group_ids(db_session, user),
+        db_session.get(Persona, persona_id) if persona_id is not None else None,
+        has_global_permission(user, Permission.MANAGE_LLMS),
+    )
 
 
 def validate_persona_ids_exist(
@@ -192,6 +363,92 @@ def fetch_persona_with_groups(db_session: Session, persona_id: int) -> Persona |
     )
 
 
+class ApiKeyIntent(Enum):
+    """What a request states about the api_key it carries."""
+
+    # A new key, taken as given. The only way to rotate to a value equal to the
+    # stored key's mask, which UNSTATED reads as an unchanged echo.
+    ROTATED = auto()
+    # Keep the stored key and ignore whatever api_key holds. The admin UI sends
+    # this with no api_key at all when the key is left alone.
+    UNCHANGED = auto()
+    # The caller does not set the flag, so the mask-echo heuristic decides. This
+    # is what keeps callers predating the flag able to rotate a key.
+    UNSTATED = auto()
+
+    @classmethod
+    def from_request_flag(cls, api_key_changed: bool | None) -> "ApiKeyIntent":
+        if api_key_changed is None:
+            return cls.UNSTATED
+        return cls.ROTATED if api_key_changed else cls.UNCHANGED
+
+
+def _resolve_embedding_api_key(
+    incoming: str | None,
+    existing: SensitiveValue[str] | None,
+    intent: ApiKeyIntent,
+) -> str | None:
+    """Pick the api_key to store for an embedding provider."""
+    if intent is ApiKeyIntent.ROTATED:
+        return incoming
+    if intent is ApiKeyIntent.UNCHANGED and existing is not None:
+        return existing.get_value(apply_mask=False)
+    # UNCHANGED with nothing stored says to keep a key that does not exist, so
+    # read the request instead of creating a provider with no key at all.
+    return _restore_masked_embedding_api_key(incoming, existing)
+
+
+def _restore_masked_embedding_api_key(
+    incoming: str | None,
+    existing: SensitiveValue[str] | None,
+) -> str | None:
+    """Restore the stored key when the caller submits the masked placeholder.
+
+    Reads mask the key, so a read-modify-write cycle would otherwise persist the
+    mask itself as the real credential.
+    """
+    if incoming is None:
+        return incoming
+
+    stored = existing.get_value(apply_mask=False) if existing is not None else None
+
+    if stored is not None:
+        # Compare against this key's own mask rather than the general shape
+        # test, so a real key that happens to look like a placeholder is still
+        # stored instead of being swallowed. Whatever is stored is preserved:
+        # the stored value cannot be told apart from a real key of the same
+        # shape, so refusing it would break providers holding a valid one.
+        #
+        # A caller rotating to a key that equals this mask exactly is read as an
+        # unchanged echo, and keeps the old key. Only api_key_changed on the
+        # request separates the two.
+        return stored if incoming == mask_string(stored) else incoming
+
+    if is_masked_credential(incoming):
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "api_key was submitted masked but has no stored value to restore — "
+            "provide the actual key.",
+        )
+    return incoming
+
+
+def ensure_embedding_url_unchanged(
+    stored_api_url: str | None, requested_api_url: str | None
+) -> None:
+    """A stored API key may only go to the URL it was saved with, so a caller
+    who does not know the key cannot send it to another host."""
+
+    def normalize(url: str | None) -> str:
+        return (url or "").strip().rstrip("/")
+
+    if normalize(stored_api_url) != normalize(requested_api_url):
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "Enter the API key again to use a new API URL.",
+        )
+
+
 def upsert_cloud_embedding_provider(
     db_session: Session, provider: CloudEmbeddingProviderCreationRequest
 ) -> CloudEmbeddingProvider:
@@ -201,16 +458,499 @@ def upsert_cloud_embedding_provider(
         .first()
     )
     if existing_provider:
-        for key, value in provider.model_dump().items():
+        # api_key_changed is a request-only flag; every remaining key is setattr'd
+        # straight onto the model.
+        updates = provider.model_dump(exclude={"api_key_changed"})
+        updates["api_key"] = _resolve_embedding_api_key(
+            provider.api_key,
+            existing_provider.api_key,
+            ApiKeyIntent.from_request_flag(provider.api_key_changed),
+        )
+        stored_key: str | None = (
+            existing_provider.api_key.get_value(apply_mask=False)
+            if existing_provider.api_key is not None
+            else None
+        )
+        # Keeps the stored key without sending it, so the caller may not know it.
+        if (
+            stored_key is not None
+            and updates["api_key"] == stored_key
+            and provider.api_key != stored_key
+        ):
+            ensure_embedding_url_unchanged(existing_provider.api_url, provider.api_url)
+        if "vertex_config" not in provider.model_fields_set:
+            # Older clients do not send authentication metadata. Preserve it for
+            # unrelated edits, but a supplied credential selects legacy auth.
+            if (
+                updates["api_key"] is not None
+                and existing_provider.vertex_config is not None
+                and not build_embedding_auth(
+                    existing_provider.provider_type,
+                    None,
+                    existing_provider.vertex_config,
+                ).uses_api_key
+            ):
+                updates["vertex_config"] = None
+            else:
+                updates.pop("vertex_config")
+        for key, value in updates.items():
             setattr(existing_provider, key, value)
     else:
-        new_provider = CloudEmbeddingProviderModel(**provider.model_dump())
+        creation = provider.model_dump(exclude={"api_key_changed"})
+        creation["api_key"] = _resolve_embedding_api_key(
+            provider.api_key,
+            None,
+            ApiKeyIntent.from_request_flag(provider.api_key_changed),
+        )
+        new_provider = CloudEmbeddingProviderModel(**creation)
 
         db_session.add(new_provider)
         existing_provider = new_provider
     db_session.commit()
     db_session.refresh(existing_provider)
     return CloudEmbeddingProvider.from_request(existing_provider)
+
+
+def _stored_max_input_tokens(
+    provider: str,
+    model_name: str,
+    max_input_tokens: int | None,
+    existing_max_input_tokens: int | None,
+) -> int | None:
+    """Refuse to *create* an override that only echoes the live LiteLLM lookup.
+
+    `ModelConfigurationView.from_model` serves `stored or get_max_input_tokens(...)`,
+    so a client that round-trips a provider it never edited sends the *resolved*
+    number back. Persisting it freezes whatever LiteLLM knew at that moment, and
+    `get_max_input_tokens_from_llm_provider` prefers the stored value forever — so
+    a model LiteLLM has since learned stays pinned to the old fallback.
+
+    Numeric equality cannot tell a deliberate pin from that echo, so this only
+    declines to write a *new* override and never clears one that is already
+    stored. That makes this purely preventive: rows already frozen by the old
+    behaviour keep their value and need a targeted repair by an operator who can
+    check the specific rows first.
+
+    Providers that read a context limit from their own source API are exempt
+    entirely: those values are authoritative, and Ollama feeds `num_ctx` from
+    the stored value.
+    """
+    if max_input_tokens is None or provider in SOURCE_API_CONTEXT_LIMIT_PROVIDERS:
+        return max_input_tokens
+
+    if existing_max_input_tokens is not None:
+        return max_input_tokens
+
+    if max_input_tokens == get_max_input_tokens(
+        model_name=model_name, model_provider=provider
+    ):
+        logger.info(
+            "Not storing max_input_tokens=%s for %s/%s: it matches the current "
+            "LiteLLM lookup, so it resolves to the same value at read time and "
+            "would only freeze this model if LiteLLM's answer later changes.",
+            max_input_tokens,
+            provider,
+            model_name,
+        )
+        return None
+
+    return max_input_tokens
+
+
+def _model_protocol_flows(
+    provider: str,
+    name: str,
+    stored_flows: set[LLMModelFlowType] | None,
+    purpose: LLMProviderPurpose,
+) -> set[LLMModelFlowType]:
+    """The stored protocol flows, else the catalog's, limited to the flows a
+    row of `purpose` may hold."""
+    allowed = PURPOSE_FLOW_TYPES[purpose]
+    if stored_flows is not None:
+        return (
+            stored_flows
+            & {
+                LLMModelFlowType.CHAT,
+                LLMModelFlowType.DECISION,
+                LLMModelFlowType.STT,
+                LLMModelFlowType.TTS,
+            }
+            & allowed
+        )
+    flows: set[LLMModelFlowType] = set()
+    if purpose == LLMProviderPurpose.CHAT and model_supports_chat(provider, name):
+        flows.add(LLMModelFlowType.CHAT)
+    if purpose == LLMProviderPurpose.VOICE:
+        if model_supports_stt(provider, name):
+            flows.add(LLMModelFlowType.STT)
+        if model_supports_tts(provider, name):
+            flows.add(LLMModelFlowType.TTS)
+    if purpose == LLMProviderPurpose.DECISION and model_supports_decisions(
+        provider, name
+    ):
+        flows.add(LLMModelFlowType.DECISION)
+    return flows
+
+
+def _validate_provider_model_defaults(
+    *,
+    existing_by_name: dict[str, ModelConfiguration],
+    roles_by_model_id: dict[int, set[ModelRole]],
+    removed_ids: list[int],
+    contextual_rag_model_ids: set[int],
+    requested_visibility: dict[str, bool],
+    merged_capabilities: dict[str, set[LLMModelFlowType]],
+) -> None:
+    for name, mc in existing_by_name.items():
+        if mc.id in removed_ids and mc.id in contextual_rag_model_ids:
+            raise ValueError(
+                f"Cannot remove '{name}'. Contextual Retrieval uses it. "
+                "Please change the Contextual Retrieval model before removing."
+            )
+        held_roles = roles_by_model_id.get(mc.id)
+        if not held_roles:
+            continue
+        held = ", ".join(sorted(role.value for role in held_roles))
+        if mc.id in removed_ids:
+            raise ValueError(
+                f"Cannot remove the default model '{name}'. It is the default for: "
+                f"{held}. Please change those defaults before removing."
+            )
+        if (
+            held_roles & _VISIBLE_ROLES
+            and mc.is_visible
+            and not requested_visibility.get(name, True)
+        ):
+            raise ValueError(
+                f"Cannot hide the default model '{name}'. It is the default for: "
+                f"{held}. Please change those defaults before hiding."
+            )
+        if name not in merged_capabilities:
+            continue
+        for role in held_roles:
+            if not model_can_hold_role(merged_capabilities[name], role):
+                raise ValueError(
+                    f"Cannot remove the capabilities that the {role.value} "
+                    f"role needs from '{name}'. Please change that default first."
+                )
+
+
+def fetch_contextual_rag_model_ids(db_session: Session) -> set[int]:
+    """The models that the current or next index uses for Contextual Retrieval."""
+    return {
+        model_id
+        for model_id in db_session.scalars(
+            select(SearchSettings.contextual_rag_model_configuration_id).where(
+                SearchSettings.status.in_(
+                    [IndexModelStatus.PRESENT, IndexModelStatus.FUTURE]
+                ),
+                SearchSettings.enable_contextual_rag.is_(True),
+            )
+        )
+        if model_id is not None
+    }
+
+
+def _provider_model_capabilities(
+    request: LLMProviderUpsertRequest,
+    existing_by_name: dict[str, ModelConfiguration],
+    purpose: LLMProviderPurpose,
+) -> tuple[dict[str, set[LLMModelFlowType]], dict[str, bool]]:
+    """Each requested model's capabilities after the save. A capability
+    outside the row's purpose is refused, so no save mixes sections. The
+    request's `supports_decisions` is ignored: decision models save through
+    upsert_decision_provider."""
+    allowed = PURPOSE_FLOW_TYPES[purpose]
+    capabilities: dict[str, set[LLMModelFlowType]] = {}
+    visibility = {mc.name: mc.is_visible for mc in request.model_configurations}
+    for mc_request in request.model_configurations:
+        existing = existing_by_name.get(mc_request.name)
+        stored_flows = set(existing.llm_model_flow_types) if existing else set()
+        merged = _model_protocol_flows(
+            request.provider,
+            mc_request.name,
+            stored_flows if existing else None,
+            purpose,
+        )
+        for capability_flow, sent in (
+            (LLMModelFlowType.VISION, mc_request.supports_image_input),
+            (LLMModelFlowType.REASONING, mc_request.supports_reasoning),
+        ):
+            keeps = sent if sent is not None else capability_flow in stored_flows
+            if keeps:
+                merged.add(capability_flow)
+        # Voice capabilities: as sent, else stored, else the catalog's. A
+        # catalog model keeps to its own direction: its client cannot serve
+        # the other one.
+        catalog_model = voice_catalog_model(request.provider, mc_request.name)
+        for capability_flow, sent, direction in (
+            (LLMModelFlowType.STT, mc_request.supports_stt, "stt"),
+            (LLMModelFlowType.TTS, mc_request.supports_tts, "tts"),
+        ):
+            if sent is True and (
+                (catalog_model is not None and catalog_model.direction != direction)
+                or not provider_supports_voice_direction(request.provider, direction)
+            ):
+                raise OnyxError(
+                    OnyxErrorCode.VALIDATION_ERROR,
+                    f"'{mc_request.name}' does not support "
+                    f"{'speech to text' if direction == 'stt' else 'text to speech'}.",
+                )
+            if sent is True:
+                merged.add(capability_flow)
+            elif sent is False or not provider_supports_voice_direction(
+                request.provider, direction
+            ):
+                # An omitted flag keeps the stored flow, except one the
+                # provider type cannot serve (e.g. after a type change).
+                merged.discard(capability_flow)
+        # A provider save never changes an image model's capability.
+        if LLMModelFlowType.IMAGE_GENERATION in stored_flows:
+            merged.add(LLMModelFlowType.IMAGE_GENERATION)
+        outside = merged - allowed
+        if outside:
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                f"'{mc_request.name}' has capabilities that a {purpose.value} "
+                f"provider cannot hold: "
+                f"{', '.join(sorted(flow.value for flow in outside))}. "
+                "Save it on a provider of its own section.",
+            )
+        if purpose == LLMProviderPurpose.VOICE and not merged & set(VOICE_FLOW_TYPES):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                f"'{mc_request.name}' is not a speech-to-text or text-to-speech "
+                "model. A voice provider holds only voice models.",
+            )
+        if (
+            purpose == LLMProviderPurpose.CHAT
+            and voice_catalog_model(request.provider, mc_request.name) is not None
+        ):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                f"'{mc_request.name}' is a voice model. Add it to a voice provider.",
+            )
+        capabilities[mc_request.name] = merged
+    return capabilities, visibility
+
+
+def resolve_upsert_purpose(
+    request: LLMProviderUpsertRequest,
+    existing: LLMProviderModel | None,
+) -> LLMProviderPurpose:
+    """The purpose a provider save writes: the stored one for an update, else
+    the request's, else the type's first non-decision purpose. Decision rows
+    save only through upsert_decision_provider."""
+    allowed = provider_purposes(request.provider)
+    if existing is not None:
+        purpose = existing.purpose
+        if request.purpose is not None and request.purpose != purpose:
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                f"This is a {purpose.value} provider. A provider's purpose "
+                "cannot change.",
+            )
+    elif request.purpose is not None:
+        purpose = request.purpose
+    else:
+        purpose = next(
+            (option for option in allowed if option != LLMProviderPurpose.DECISION),
+            LLMProviderPurpose.DECISION,
+        )
+    if purpose == LLMProviderPurpose.DECISION:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Decision providers save through the decision provider API.",
+        )
+    if purpose not in allowed:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            f"A {request.provider} provider cannot serve {purpose.value}.",
+        )
+    if request.image_models and purpose != LLMProviderPurpose.CHAT:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Image models belong on a chat provider.",
+        )
+    return purpose
+
+
+def upsert_decision_provider(
+    request: DecisionProviderUpsertRequest,
+    db_session: Session,
+    discovered_models: dict[str, bool] | None = None,
+) -> LLMProviderView:
+    """Create or edit a decision row: its credentials, name and decision
+    models. The row holds only the selected models, each with only the
+    DECISION capability; a model the admin deselects is removed, unless it
+    has a cost override, which keeps its row without the capability."""
+    selected_names = set(request.selected_model_names)
+    for name in selected_names:
+        if not (
+            name in discovered_models
+            if discovered_models is not None
+            else model_supports_decisions(request.provider, name)
+        ):
+            raise ValueError(f"Model '{name}' does not support decisions")
+    if LLMProviderPurpose.DECISION not in provider_purposes(request.provider):
+        raise ValueError(f"A {request.provider} provider cannot serve decisions")
+    provider = (
+        fetch_existing_llm_provider_by_id(request.id, db_session)
+        if request.id is not None
+        else None
+    )
+    if request.id is not None and provider is None:
+        raise ValueError(f"LLM provider {request.id} not found")
+    if provider is not None and provider.purpose != LLMProviderPurpose.DECISION:
+        raise ValueError(f"LLM provider {request.id} is not a decision provider")
+    if provider is None:
+        provider = LLMProviderModel(
+            provider=request.provider,
+            name=request.name,
+            is_auto_mode=False,
+            is_public=True,
+            purpose=LLMProviderPurpose.DECISION,
+        )
+        db_session.add(provider)
+        db_session.flush()
+    existing = {model.name: model for model in provider.model_configurations}
+    if "name" in request.model_fields_set:
+        provider.name = request.name
+    provider.api_key = request.api_key  # ty: ignore[invalid-assignment]
+    if request.api_secret_changed or provider.api_secret is None:
+        provider.api_secret = request.api_secret  # ty: ignore[invalid-assignment]
+    provider.api_base = request.api_base
+    provider.api_version = request.api_version
+    provider.custom_config = request.custom_config
+    deselected_ids = [
+        model.id for name, model in existing.items() if name not in selected_names
+    ]
+    # A deselected model with a cost override keeps its row without the
+    # DECISION flow, so the override still applies when it is selected again.
+    priced_ids = (
+        set(
+            db_session.scalars(
+                select(ModelCostOverride.model_configuration_id).where(
+                    ModelCostOverride.model_configuration_id.in_(deselected_ids)
+                )
+            ).all()
+        )
+        if deselected_ids
+        else set()
+    )
+    removed_ids = [
+        model_id for model_id in deselected_ids if model_id not in priced_ids
+    ]
+    if removed_ids:
+        db_session.execute(
+            delete(ModelConfiguration).where(ModelConfiguration.id.in_(removed_ids))
+        )
+    if priced_ids:
+        db_session.execute(
+            delete(LLMModelFlow).where(
+                LLMModelFlow.model_configuration_id.in_(priced_ids)
+            )
+        )
+    kept_ids = [model.id for name, model in existing.items() if name in selected_names]
+    if kept_ids:
+        db_session.execute(
+            delete(LLMModelFlow).where(
+                LLMModelFlow.model_configuration_id.in_(kept_ids),
+                LLMModelFlow.llm_model_flow_type != LLMModelFlowType.DECISION,
+            )
+        )
+        for model_id in kept_ids:
+            create_new_flow_mapping__no_commit(
+                db_session, model_id, LLMModelFlowType.DECISION
+            )
+    for name, custom_display_name in request.custom_display_names.items():
+        kept = existing.get(name)
+        if kept is not None and name in selected_names:
+            kept.custom_display_name = custom_display_name
+    insert_new_model_configurations__no_commit(
+        db_session,
+        provider.id,
+        [
+            NewModelConfiguration(
+                name=name,
+                supported_flows=[LLMModelFlowType.DECISION],
+                is_visible=False,
+                max_input_tokens=None,
+                display_name=None,
+                custom_display_name=request.custom_display_names.get(name),
+            )
+            for name in sorted(selected_names - existing.keys())
+        ],
+    )
+    if request.default_changes:
+        db_session.flush()
+        apply_default_changes__no_commit(
+            db_session,
+            {
+                role: (
+                    DefaultModel(
+                        provider_id=change.provider_id or provider.id,
+                        model_name=change.model_name,
+                    )
+                    if change is not None
+                    else None
+                )
+                for role, change in request.default_changes.items()
+            },
+        )
+    provider_id = provider.id
+    db_session.commit()
+    db_session.expire_all()
+    saved = fetch_existing_llm_provider_by_id(provider_id, db_session)
+    if saved is None:
+        raise ValueError(f"LLM provider {provider_id} vanished after commit")
+    return LLMProviderView.from_model(saved, include_voice_models=True)
+
+
+def _first_visible_voice_model(
+    db_session: Session, provider_id: int, provider: str, flow: LLMModelFlowType
+) -> ModelConfiguration | None:
+    """The provider's first visible model with `flow`: catalog order, then
+    name."""
+    models = db_session.scalars(
+        select(ModelConfiguration).where(
+            ModelConfiguration.llm_provider_id == provider_id,
+            ModelConfiguration.is_visible.is_(True),
+            ModelConfiguration.llm_model_flows.any(
+                LLMModelFlow.llm_model_flow_type == flow
+            ),
+        )
+    ).all()
+    catalog_order = {
+        model.name: index
+        for index, model in enumerate(voice_models_for_provider(provider))
+    }
+    ordered = sorted(
+        models,
+        key=lambda mc: (catalog_order.get(mc.name, len(catalog_order)), mc.name),
+    )
+    return ordered[0] if ordered else None
+
+
+def _assign_unset_voice_roles__no_commit(
+    db_session: Session,
+    provider_id: int,
+    provider: str,
+    roles_set_by_save: set[ModelRole],
+) -> None:
+    """On a new voice provider's first save, its first visible voice model for
+    a direction becomes that direction's default when none is set, unless the
+    save sets or clears that role itself."""
+    for role, flow in (
+        (ModelRole.STT, LLMModelFlowType.STT),
+        (ModelRole.TTS, LLMModelFlowType.TTS),
+    ):
+        if role in roles_set_by_save or fetch_role_model(db_session, role):
+            continue
+        db_session.flush()
+        first = _first_visible_voice_model(db_session, provider_id, provider, flow)
+        if first is not None:
+            set_role_model__no_commit(db_session, role, provider_id, first.name)
 
 
 def upsert_llm_provider(
@@ -227,8 +967,11 @@ def upsert_llm_provider(
                 f"LLM provider with id {llm_provider_upsert_request.id} not found"
             )
 
-    else:
-        existing_llm_provider = LLMProviderModel(name=llm_provider_upsert_request.name)
+    purpose = resolve_upsert_purpose(llm_provider_upsert_request, existing_llm_provider)
+    if existing_llm_provider is None:
+        existing_llm_provider = LLMProviderModel(
+            name=llm_provider_upsert_request.name, purpose=purpose
+        )
         db_session.add(existing_llm_provider)
 
     # Filter out empty strings and None values from custom_config to allow
@@ -250,16 +993,28 @@ def upsert_llm_provider(
     if "name" in llm_provider_upsert_request.model_fields_set:
         existing_llm_provider.name = llm_provider_upsert_request.name
     existing_llm_provider.provider = llm_provider_upsert_request.provider
-    # EncryptedString accepts str for writes, returns SensitiveValue for reads
+    # EncryptedString accepts str for writes, returns SensitiveValue for reads.
+    # The API layer resolves api_key and api_secret to the values to store.
     existing_llm_provider.api_key = (  # ty: ignore[invalid-assignment]
         llm_provider_upsert_request.api_key
     )
+    # Absent keeps the stored secret, for callers that never send one.
+    if "api_secret" in llm_provider_upsert_request.model_fields_set:
+        existing_llm_provider.api_secret = (  # ty: ignore[invalid-assignment]
+            llm_provider_upsert_request.api_secret
+        )
     existing_llm_provider.api_base = api_base
     existing_llm_provider.api_version = llm_provider_upsert_request.api_version
     existing_llm_provider.custom_config = custom_config
+    # Absent keeps the stored voice settings; null clears them.
+    if "voice_config" in llm_provider_upsert_request.model_fields_set:
+        existing_llm_provider.voice_config = llm_provider_upsert_request.voice_config
 
     existing_llm_provider.is_public = llm_provider_upsert_request.is_public
-    existing_llm_provider.is_auto_mode = llm_provider_upsert_request.is_auto_mode
+    # Only chat rows follow the chat catalog.
+    existing_llm_provider.is_auto_mode = (
+        llm_provider_upsert_request.is_auto_mode and purpose == LLMProviderPurpose.CHAT
+    )
     existing_llm_provider.deployment_name = llm_provider_upsert_request.deployment_name
 
     if not existing_llm_provider.id:
@@ -275,32 +1030,70 @@ def upsert_llm_provider(
         mc.name for mc in llm_provider_upsert_request.model_configurations
     }
 
-    # Build a lookup of requested visibility by model name
-    requested_visibility = {
-        mc.name: mc.is_visible
-        for mc in llm_provider_upsert_request.model_configurations
+    merged_capabilities, requested_visibility = _provider_model_capabilities(
+        llm_provider_upsert_request, existing_by_name, purpose
+    )
+
+    # Delete removed models, unless the caller asked to keep what it did not send.
+    # Image generation models are managed from the image generation page.
+    image_gen_model_ids = (
+        set(
+            db_session.scalars(
+                select(ImageGenerationConfig.model_configuration_id)
+                .join(ModelConfiguration)
+                .where(ModelConfiguration.llm_provider_id == existing_llm_provider.id)
+            )
+        )
+        if existing_llm_provider.id is not None
+        else set()
+    )
+    removed_ids = (
+        []
+        if llm_provider_upsert_request.keep_existing_models
+        else [
+            mc.id
+            for name, mc in existing_by_name.items()
+            if name not in models_to_exist and mc.id not in image_gen_model_ids
+        ]
+    )
+
+    # Only the visible-to-hidden transition is refused, not the steady state. A
+    # default can already sit on a hidden model — sync_auto_mode_models hides
+    # models dropped from the recommendations and re-points only the chat
+    # default — and both the admin form and the auto-mode transition re-send
+    # every model's stored visibility. Refusing the steady state would fail
+    # unrelated edits such as an API key rotation.
+    # An omitted image generation model keeps its row but leaves chat.
+    image_only_models = (
+        []
+        if llm_provider_upsert_request.keep_existing_models
+        else [
+            mc
+            for name, mc in existing_by_name.items()
+            if name not in models_to_exist and mc.id in image_gen_model_ids
+        ]
+    )
+
+    # A role the save moves or clears never holds its old model in place.
+    default_changes = llm_provider_upsert_request.default_changes
+    roles_by_model_id = {
+        model_id: roles - default_changes.keys()
+        for model_id, roles in fetch_roles_by_model_id(db_session).items()
     }
 
-    # Delete removed models
-    removed_ids = [
-        mc.id for name, mc in existing_by_name.items() if name not in models_to_exist
-    ]
-
-    default_model = fetch_default_llm_model(db_session)
-
-    # Prevent removing and hiding the default model
-    if default_model:
-        for name, mc in existing_by_name.items():
-            if mc.id == default_model.id:
-                if default_model.id in removed_ids:
-                    raise ValueError(
-                        f"Cannot remove the default model '{name}'. Please change the default model before removing."
-                    )
-                if not requested_visibility.get(name, True):
-                    raise ValueError(
-                        f"Cannot hide the default model '{name}'. Please change the default model before hiding."
-                    )
-                break
+    _validate_provider_model_defaults(
+        existing_by_name=existing_by_name,
+        roles_by_model_id=roles_by_model_id,
+        removed_ids=removed_ids,
+        contextual_rag_model_ids=fetch_contextual_rag_model_ids(db_session),
+        requested_visibility=requested_visibility,
+        # An omitted image model keeps its row and only its image capability.
+        merged_capabilities=merged_capabilities
+        | {
+            mc.name: set(mc.llm_model_flow_types) & {LLMModelFlowType.IMAGE_GENERATION}
+            for mc in image_only_models
+        },
+    )
 
     if removed_ids:
         db_session.query(ModelConfiguration).filter(
@@ -308,35 +1101,137 @@ def upsert_llm_provider(
         ).delete(synchronize_session="fetch")
         db_session.flush()
 
+    for mc in image_only_models:
+        update_model_configuration__no_commit(
+            db_session=db_session,
+            model_configuration_id=mc.id,
+            supported_flows=[],
+            is_visible=False,
+            max_input_tokens=mc.max_input_tokens,
+            display_name=mc.display_name,
+            custom_display_name=mc.custom_display_name,
+            reasoning_effort_max=mc.reasoning_effort_max,
+            reasoning_effort_default=mc.reasoning_effort_default,
+            temperature_default=mc.temperature_default,
+        )
+
+    new_models: list[NewModelConfiguration] = []
     for model_config in llm_provider_upsert_request.model_configurations:
-        supported_flows = [LLMModelFlowType.CHAT]
-        if model_config.supports_image_input:
-            supported_flows.append(LLMModelFlowType.VISION)
-        if model_config.supports_reasoning:
-            supported_flows.append(LLMModelFlowType.REASONING)
+        supported_flows = list(merged_capabilities[model_config.name])
 
         existing = existing_by_name.get(model_config.name)
         if existing:
+            # An omitted field keeps the stored value. Validate the merged
+            # policy, not just what was sent.
+            merged_reasoning_max = (
+                model_config.reasoning_effort_max
+                if model_config.reasoning_effort_max_provided
+                else existing.reasoning_effort_max
+            )
+            merged_reasoning_default = (
+                model_config.reasoning_effort_default
+                if model_config.reasoning_effort_default_provided
+                else existing.reasoning_effort_default
+            )
+            merged_temperature = (
+                model_config.temperature_default
+                if model_config.temperature_default_provided
+                else existing.temperature_default
+            )
+            ensure_default_within_max(merged_reasoning_default, merged_reasoning_max)
+            # Router status is additive like the capability flags.
+            existing.is_router = existing.is_router or model_config.is_router
             update_model_configuration__no_commit(
                 db_session=db_session,
                 model_configuration_id=existing.id,
                 supported_flows=supported_flows,
                 is_visible=model_config.is_visible,
-                max_input_tokens=model_config.max_input_tokens,
+                max_input_tokens=_stored_max_input_tokens(
+                    provider=llm_provider_upsert_request.provider,
+                    model_name=model_config.name,
+                    max_input_tokens=model_config.max_input_tokens,
+                    existing_max_input_tokens=existing.max_input_tokens,
+                ),
                 display_name=model_config.display_name,
                 custom_display_name=model_config.custom_display_name,
+                reasoning_effort_max=merged_reasoning_max,
+                reasoning_effort_default=merged_reasoning_default,
+                temperature_default=merged_temperature,
             )
         else:
-            insert_new_model_configuration__no_commit(
-                db_session=db_session,
-                llm_provider_id=existing_llm_provider.id,
-                model_name=model_config.name,
-                supported_flows=supported_flows,
-                is_visible=model_config.is_visible,
-                max_input_tokens=model_config.max_input_tokens,
-                display_name=model_config.display_name,
-                custom_display_name=model_config.custom_display_name,
+            new_models.append(
+                NewModelConfiguration(
+                    name=model_config.name,
+                    supported_flows=supported_flows,
+                    is_visible=model_config.is_visible,
+                    max_input_tokens=_stored_max_input_tokens(
+                        provider=llm_provider_upsert_request.provider,
+                        model_name=model_config.name,
+                        max_input_tokens=model_config.max_input_tokens,
+                        # New row, so there is no stored override to preserve.
+                        existing_max_input_tokens=None,
+                    ),
+                    display_name=model_config.display_name,
+                    custom_display_name=model_config.custom_display_name,
+                    reasoning_effort_max=model_config.reasoning_effort_max,
+                    reasoning_effort_default=model_config.reasoning_effort_default,
+                    temperature_default=model_config.temperature_default,
+                    is_router=model_config.is_router,
+                )
             )
+    insert_new_model_configurations__no_commit(
+        db_session, existing_llm_provider.id, new_models
+    )
+
+    db_session.flush()
+    connected_image_model_ids = apply_image_model_changes__no_commit(
+        db_session, existing_llm_provider.id, llm_provider_upsert_request.image_models
+    )
+    if default_changes:
+        db_session.flush()
+        apply_default_changes__no_commit(
+            db_session,
+            {
+                role: (
+                    DefaultModel(
+                        provider_id=change.provider_id or existing_llm_provider.id,
+                        model_name=change.model_name,
+                    )
+                    if change is not None
+                    else None
+                )
+                for role, change in default_changes.items()
+            },
+        )
+    candidate = llm_provider_upsert_request.chat_default_candidate
+    if candidate is not None and ModelRole.CHAT not in default_changes:
+        db_session.flush()
+        candidate_model = fetch_model_configuration_by_provider_id_and_name(
+            db_session, existing_llm_provider.id, candidate
+        )
+        if candidate_model is not None and model_can_hold_role(
+            set(candidate_model.llm_model_flow_types), ModelRole.CHAT
+        ):
+            set_role_model__no_commit(
+                db_session, ModelRole.CHAT, existing_llm_provider.id, candidate
+            )
+    # Only a new provider fills an unset voice default. Later saves keep an
+    # admin's "No Default" choice.
+    if purpose == LLMProviderPurpose.VOICE and llm_provider_upsert_request.id is None:
+        _assign_unset_voice_roles__no_commit(
+            db_session,
+            existing_llm_provider.id,
+            llm_provider_upsert_request.provider,
+            set(default_changes),
+        )
+    # Connecting an image model turns image generation on when nothing else
+    # holds it, unless this save clears it on purpose.
+    if (
+        connected_image_model_ids
+        and ModelRole.IMAGE_GENERATION not in default_changes
+        and fetch_default_image_model_configuration_id(db_session) is None
+    ):
+        set_default_image_model__no_commit(db_session, connected_image_model_ids[0])
 
     # Make sure the relationship table stays up to date
     update_group_llm_provider_relationships__no_commit(
@@ -350,17 +1245,21 @@ def upsert_llm_provider(
         persona_ids=llm_provider_upsert_request.personas,
     )
 
-    db_session.flush()
-    db_session.refresh(existing_llm_provider)
-
     try:
         db_session.commit()
     except Exception as e:
         db_session.rollback()
         raise ValueError(f"Failed to save LLM provider: {str(e)}") from e
 
-    full_llm_provider = LLMProviderView.from_model(existing_llm_provider)
-    return full_llm_provider
+    # Expire everything so the re-read refreshes the model collection and the
+    # flows the Core statements changed behind the ORM, then load models and
+    # flows eagerly: the view would otherwise lazy-load flows per model.
+    provider_id = existing_llm_provider.id
+    db_session.expire_all()
+    saved_llm_provider = fetch_existing_llm_provider_by_id(provider_id, db_session)
+    if saved_llm_provider is None:
+        raise ValueError(f"LLM provider {provider_id} vanished after commit")
+    return LLMProviderView.from_model(saved_llm_provider, include_voice_models=True)
 
 
 def sync_model_configurations(
@@ -387,36 +1286,81 @@ def sync_model_configurations(
     if not provider:
         raise ValueError(f"LLM Provider with id={provider_id} not found")
 
-    existing_by_name = {mc.name: mc for mc in provider.model_configurations}
+    if provider.provider == LlmProviderNames.TYPESAFE and any(
+        model.supports_chat for model in models
+    ):
+        raise ValueError("TypeSafe AI does not support chat model discovery")
+    # Discovery stores models on chat rows only. A decision row's models come
+    # from upsert_decision_provider.
+    if provider.purpose != LLMProviderPurpose.CHAT:
+        return 0
 
-    new_count = 0
-    upgraded_flow_count = 0
+    existing_by_name = {mc.name: mc for mc in provider.model_configurations}
+    roles_by_model_id: dict[int, set[ModelRole]] | None = None
+
+    new_models: list[NewModelConfiguration] = []
+    upgraded_count: int = 0
     for model in models:
         existing = existing_by_name.get(model.name)
         if existing is None:
+            # A decision-only model belongs on a decision row.
+            if model.supports_decisions and not model.supports_chat:
+                continue
             # Insert new model with is_visible=False (user must explicitly enable)
-            supported_flows = [LLMModelFlowType.CHAT]
+            supported_flows = [LLMModelFlowType.CHAT] if model.supports_chat else []
             if model.supports_image_input:
                 supported_flows.append(LLMModelFlowType.VISION)
             if model.supports_reasoning:
                 supported_flows.append(LLMModelFlowType.REASONING)
 
-            insert_new_model_configuration__no_commit(
-                db_session=db_session,
-                llm_provider_id=provider.id,
-                model_name=model.name,
-                supported_flows=supported_flows,
-                is_visible=False,
-                max_input_tokens=model.max_input_tokens,
-                display_name=model.display_name,
+            new_models.append(
+                NewModelConfiguration(
+                    name=model.name,
+                    supported_flows=supported_flows,
+                    is_visible=False,
+                    max_input_tokens=model.max_input_tokens,
+                    display_name=model.display_name,
+                    is_router=model.is_router,
+                )
             )
-            new_count += 1
             continue
 
+        # Router status is additive like the capability flags.
+        if model.is_router and not existing.is_router:
+            existing.is_router = True
+            upgraded_count += 1
+
         # Existing model: add newly-reported capability flags (additive only).
-        # TODO(ENG-4233): durable admin flow removals; avoid per-model lazy-load.
+        # TODO(ENG-4233): durable admin flow removals.
         existing_flows = set(existing.llm_model_flow_types)
         missing_flows: list[LLMModelFlowType] = []
+        if model.supports_chat and LLMModelFlowType.CHAT not in existing_flows:
+            missing_flows.append(LLMModelFlowType.CHAT)
+        if (
+            model.supports_decisions
+            and not model.supports_chat
+            and LLMModelFlowType.CHAT in existing_flows
+        ):
+            if roles_by_model_id is None:
+                roles_by_model_id = fetch_roles_by_model_id(db_session)
+            held_roles = roles_by_model_id.get(existing.id, set())
+            flows_without_chat = existing_flows - {LLMModelFlowType.CHAT}
+            if any(
+                not model_can_hold_role(flows_without_chat, role) for role in held_roles
+            ):
+                logger.warning(
+                    "Keeping chat support on %s because it holds roles: %s",
+                    existing.name,
+                    ", ".join(sorted(role.value for role in held_roles)),
+                )
+            else:
+                db_session.execute(
+                    delete(LLMModelFlow).where(
+                        LLMModelFlow.model_configuration_id == existing.id,
+                        LLMModelFlow.llm_model_flow_type == LLMModelFlowType.CHAT,
+                    )
+                )
+                upgraded_count += 1
         if model.supports_image_input and LLMModelFlowType.VISION not in existing_flows:
             missing_flows.append(LLMModelFlowType.VISION)
         if (
@@ -431,9 +1375,12 @@ def sync_model_configurations(
                 model_configuration_id=existing.id,
                 flow_type=flow_type,
             )
-            upgraded_flow_count += 1
+            upgraded_count += 1
 
-    if new_count > 0 or upgraded_flow_count > 0:
+    insert_new_model_configurations__no_commit(db_session, provider.id, new_models)
+    new_count = len(new_models)
+
+    if new_count > 0 or upgraded_count > 0:
         db_session.commit()
 
     return new_count
@@ -467,10 +1414,7 @@ def fetch_existing_models(
         select(ModelConfiguration)
         .join(LLMModelFlow)
         .where(LLMModelFlow.llm_model_flow_type.in_(flow_types))
-        .options(
-            selectinload(ModelConfiguration.llm_provider),
-            selectinload(ModelConfiguration.llm_model_flows),
-        )
+        .options(selectinload(ModelConfiguration.llm_provider))
     )
 
     return list(db_session.scalars(models).all())
@@ -481,6 +1425,8 @@ def fetch_existing_llm_providers(
     flow_type_filter: list[LLMModelFlowType],
     only_public: bool = False,
     exclude_image_generation_providers: bool = True,
+    include_model_configurations: bool = True,
+    include_voice_only: bool = False,
 ) -> list[LLMProviderModel]:
     """Fetch all LLM providers with optional filtering.
 
@@ -490,8 +1436,15 @@ def fetch_existing_llm_providers(
         only_public: If True, only return public providers
         exclude_image_generation_providers: If True, exclude providers that are
             used for image generation configs
+        include_model_configurations: If False, leave model_configurations
+            unloaded. A provider can hold tens of thousands of rows, so callers
+            that only need a page use fetch_model_configurations_page instead.
+        include_voice_only: Keep the voice rows (the admin listing). Chat-side
+            callers leave them out.
     """
     stmt = select(LLMProviderModel)
+    if not include_voice_only:
+        stmt = stmt.where(~voice_provider_clause())
 
     if flow_type_filter:
         providers_with_flows = (
@@ -503,21 +1456,109 @@ def fetch_existing_llm_providers(
         stmt = stmt.where(LLMProviderModel.id.in_(providers_with_flows))
 
     if exclude_image_generation_providers:
-        image_gen_provider_ids = select(ModelConfiguration.llm_provider_id).join(
-            ImageGenerationConfig
+        image_gen_provider_ids = (
+            select(ModelConfiguration.llm_provider_id)
+            .join(ImageGenerationConfig)
+            .where(ImageGenerationConfig.llm_provider_owned.is_(True))
         )
         stmt = stmt.where(~LLMProviderModel.id.in_(image_gen_provider_ids))
 
     stmt = stmt.options(
-        selectinload(LLMProviderModel.model_configurations),
         selectinload(LLMProviderModel.groups),
         selectinload(LLMProviderModel.personas),
     )
+    if include_model_configurations:
+        stmt = stmt.options(selectinload(LLMProviderModel.model_configurations))
 
     providers = list(db_session.scalars(stmt).all())
     if only_public:
         return [provider for provider in providers if provider.is_public]
     return providers
+
+
+class ModelConfigurationWindow(BaseModel):
+    """One page of a provider's stored model rows and where the next starts."""
+
+    # ORM rows ride inside, as in db/projects.py
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    model_configurations: list[ModelConfiguration]
+    next_offset: int | None
+
+
+def fetch_model_configurations_page(
+    db_session: Session,
+    provider_ids: list[int],
+    offset: int = 0,
+    name_query: str | None = None,
+    flow_type: LLMModelFlowType | None = None,
+) -> dict[int, ModelConfigurationWindow]:
+    """The same LLM_PROVIDER_MODEL_PAGE_SIZE window of every provider's models,
+    visible first (routers before other visible models, so a picker's router
+    tab sees them all on page one) then by name. `name_query` narrows each
+    provider to models whose name or display names contain it, so a picker can
+    search models it has not paged in yet."""
+    if not provider_ids:
+        return {}
+
+    row_number = (
+        func.row_number()
+        .over(
+            partition_by=ModelConfiguration.llm_provider_id,
+            order_by=(
+                ModelConfiguration.is_visible.desc(),
+                ModelConfiguration.is_router.desc(),
+                ModelConfiguration.name,
+                ModelConfiguration.id,
+            ),
+        )
+        .label("row_number")
+    )
+    ranked_stmt = select(ModelConfiguration.id.label("id"), row_number).where(
+        ModelConfiguration.llm_provider_id.in_(provider_ids)
+    )
+    if flow_type is not None:
+        ranked_stmt = ranked_stmt.where(
+            ModelConfiguration.llm_model_flows.any(
+                LLMModelFlow.llm_model_flow_type == flow_type
+            )
+        )
+    if name_query:
+        ranked_stmt = ranked_stmt.where(
+            or_(
+                ModelConfiguration.name.icontains(name_query, autoescape=True),
+                ModelConfiguration.display_name.icontains(name_query, autoescape=True),
+                ModelConfiguration.custom_display_name.icontains(
+                    name_query, autoescape=True
+                ),
+            )
+        )
+    ranked = ranked_stmt.subquery()
+
+    # One row past the window says whether a next page exists, without a count.
+    window_end = offset + LLM_PROVIDER_MODEL_PAGE_SIZE
+    stmt = (
+        select(ModelConfiguration)
+        .join(ranked, ranked.c.id == ModelConfiguration.id)
+        .where(ranked.c.row_number > offset, ranked.c.row_number <= window_end + 1)
+        .order_by(ModelConfiguration.llm_provider_id, ranked.c.row_number)
+    )
+    rows_by_provider: dict[int, list[ModelConfiguration]] = {
+        provider_id: [] for provider_id in provider_ids
+    }
+    for model_configuration in db_session.scalars(stmt):
+        rows_by_provider[model_configuration.llm_provider_id].append(
+            model_configuration
+        )
+    return {
+        provider_id: ModelConfigurationWindow(
+            model_configurations=rows[:LLM_PROVIDER_MODEL_PAGE_SIZE],
+            next_offset=(
+                window_end if len(rows) > LLM_PROVIDER_MODEL_PAGE_SIZE else None
+            ),
+        )
+        for provider_id, rows in rows_by_provider.items()
+    }
 
 
 def fetch_first_accessible_llm_provider_by_type(
@@ -532,7 +1573,10 @@ def fetch_first_accessible_llm_provider_by_type(
     """
     providers = db_session.scalars(
         select(LLMProviderModel)
-        .where(LLMProviderModel.provider == provider_type)
+        .where(
+            LLMProviderModel.provider == provider_type,
+            chat_provider_clause(),
+        )
         .options(
             load_only(
                 LLMProviderModel.id,
@@ -544,7 +1588,7 @@ def fetch_first_accessible_llm_provider_by_type(
         .order_by(LLMProviderModel.id.asc())
     )
     user_group_ids = fetch_user_group_ids(db_session, user)
-    is_admin = user.role == UserRole.ADMIN
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
     provider = next(
         (
             provider
@@ -553,7 +1597,7 @@ def fetch_first_accessible_llm_provider_by_type(
                 provider,
                 user_group_ids,
                 persona=None,
-                is_admin=is_admin,
+                can_manage_llms=can_manage_llms,
             )
         ),
         None,
@@ -563,36 +1607,162 @@ def fetch_first_accessible_llm_provider_by_type(
     return provider
 
 
-def fetch_existing_llm_provider(
-    name: str, db_session: Session
+def fetch_first_llm_provider(
+    db_session: Session, provider: str
 ) -> LLMProviderModel | None:
-    provider_model = db_session.scalar(
+    """The tenant's lowest-ID setup of this provider (the `provider` column,
+    e.g. "openai"), for background work that runs for the whole tenant, not
+    for one user."""
+    return db_session.scalars(
         select(LLMProviderModel)
-        .where(LLMProviderModel.name == name)
+        .where(LLMProviderModel.provider == provider, chat_provider_clause())
+        .order_by(LLMProviderModel.id.asc())
+        .limit(1)
+    ).first()
+
+
+def fetch_all_accessible_llm_providers(
+    db_session: Session, user: User
+) -> list[LLMProviderView]:
+    """Every provider the ``user`` can access (is_public / group rules).
+    persona=None below: with no persona context, a provider restricted to
+    specific personas is intentionally excluded even when otherwise public."""
+    provider_models = db_session.scalars(
+        select(LLMProviderModel)
+        .where(~voice_provider_clause())
+        .order_by(LLMProviderModel.id.asc())
         .options(
             selectinload(LLMProviderModel.model_configurations),
             selectinload(LLMProviderModel.groups),
             selectinload(LLMProviderModel.personas),
         )
     )
+    user_group_ids = fetch_user_group_ids(db_session, user)
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
+    # This per-turn catalog never uses the key (the gateway injects it per
+    # selected model), so skip the per-provider decrypt + audit.
+    return [
+        LLMProviderView.from_model(p, include_api_key=False)
+        for p in provider_models
+        if can_user_access_llm_provider(
+            p, user_group_ids, persona=None, can_manage_llms=can_manage_llms
+        )
+    ]
 
-    return provider_model
+
+def fetch_all_llm_providers_accessible_in_any_context(
+    db_session: Session, user: User
+) -> list[LLMProviderView]:
+    """Return providers usable globally or through any agent the user can access."""
+    accessible_persona_ids = {
+        persona.id
+        for persona in get_raw_personas_for_user(
+            user,
+            db_session,
+            get_editable=False,
+            include_slack_bot_personas=True,
+        )
+    }
+    provider_models = fetch_existing_llm_providers(db_session, [])
+    user_group_ids = fetch_user_group_ids(db_session, user)
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
+
+    def is_accessible(provider: LLMProviderModel) -> bool:
+        if can_user_access_llm_provider(
+            provider, user_group_ids, persona=None, can_manage_llms=can_manage_llms
+        ):
+            return True
+        return any(
+            persona.id in accessible_persona_ids
+            and can_user_access_llm_provider(
+                provider, user_group_ids, persona, can_manage_llms=can_manage_llms
+            )
+            for persona in provider.personas
+        )
+
+    return [
+        LLMProviderView.from_model(provider, include_api_key=False)
+        for provider in provider_models
+        if is_accessible(provider)
+    ]
+
+
+def fetch_existing_llm_provider(
+    name: str, db_session: Session, include_model_configurations: bool = True
+) -> LLMProviderModel | None:
+    # Duplicate names can predate upsert validation; order by id for determinism.
+    stmt = (
+        select(LLMProviderModel)
+        .where(LLMProviderModel.name == name)
+        .order_by(LLMProviderModel.id)
+        .options(
+            selectinload(LLMProviderModel.groups),
+            selectinload(LLMProviderModel.personas),
+        )
+    )
+    if include_model_configurations:
+        stmt = stmt.options(selectinload(LLMProviderModel.model_configurations))
+
+    return db_session.scalar(stmt)
 
 
 def fetch_existing_llm_provider_by_id(
-    id: int, db_session: Session
+    id: int, db_session: Session, include_model_configurations: bool = True
 ) -> LLMProviderModel | None:
-    provider_model = db_session.scalar(
+    stmt = (
         select(LLMProviderModel)
         .where(LLMProviderModel.id == id)
         .options(
-            selectinload(LLMProviderModel.model_configurations),
             selectinload(LLMProviderModel.groups),
             selectinload(LLMProviderModel.personas),
         )
     )
+    if include_model_configurations:
+        stmt = stmt.options(selectinload(LLMProviderModel.model_configurations))
 
-    return provider_model
+    return db_session.scalar(stmt)
+
+
+def get_llm_provider_by_pk(
+    db_session: Session, provider_id: int
+) -> LLMProviderModel | None:
+    """Primary-key lookup. Unlike `fetch_existing_llm_provider_by_id`, this returns
+    the row the session already holds without a query, and adds no eager loads."""
+    return db_session.get(LLMProviderModel, provider_id)
+
+
+def add_llm_provider__no_commit(
+    db_session: Session, llm_provider: LLMProviderModel
+) -> None:
+    """Add a newly built provider row as is. The caller flushes to get its id."""
+    db_session.add(llm_provider)
+
+
+def add_model_configuration__no_commit(
+    db_session: Session, model_configuration: ModelConfiguration
+) -> None:
+    """Add a newly built model configuration row as is. The caller flushes to
+    get its id."""
+    db_session.add(model_configuration)
+
+
+def fetch_accessible_llm_provider_by_id(
+    db_session: Session, user: User, provider_id: int
+) -> LLMProviderView | None:
+    """``provider_id``'s view when ``user`` may access it (is_public / group
+    rules; persona-restricted providers are excluded — no persona context)."""
+    provider_model = fetch_existing_llm_provider_by_id(provider_id, db_session)
+    if provider_model is None:
+        return None
+    user_group_ids = fetch_user_group_ids(db_session, user)
+    if not can_user_access_llm_provider(
+        provider_model,
+        user_group_ids,
+        persona=None,
+        can_manage_llms=has_global_permission(user, Permission.MANAGE_LLMS),
+    ):
+        return None
+    return LLMProviderView.from_model(provider_model)
 
 
 def fetch_existing_llm_provider_by_name_and_type(
@@ -610,6 +1780,7 @@ def fetch_existing_llm_provider_by_name_and_type(
             .where(
                 LLMProviderModel.name == name,
                 LLMProviderModel.provider == provider_type,
+                chat_provider_clause(),
             )
             .options(
                 selectinload(LLMProviderModel.model_configurations),
@@ -643,6 +1814,7 @@ def fetch_existing_llm_provider_by_type_nameless(
             .where(
                 LLMProviderModel.provider == provider_type,
                 LLMProviderModel.name.is_(None),
+                chat_provider_clause(),
             )
             .options(
                 selectinload(LLMProviderModel.model_configurations),
@@ -671,35 +1843,35 @@ def fetch_embedding_provider(
     )
 
 
-def fetch_default_llm_model(db_session: Session) -> ModelConfiguration | None:
-    return fetch_default_model(db_session, LLMModelFlowType.CHAT)
+def fetch_roles_by_model_id(db_session: Session) -> dict[int, set[ModelRole]]:
+    """Which roles each model configuration holds. One model commonly holds
+    several (the chat model often processes images too)."""
+    rows = db_session.execute(
+        select(
+            ModelRoleAssignment.model_configuration_id, ModelRoleAssignment.role
+        ).where(ModelRoleAssignment.model_configuration_id.is_not(None))
+    ).all()
+
+    roles: dict[int, set[ModelRole]] = {}
+    for model_configuration_id, role in rows:
+        roles.setdefault(model_configuration_id, set()).add(role)
+    return roles
 
 
-def fetch_default_vision_model(db_session: Session) -> ModelConfiguration | None:
-    return fetch_default_model(db_session, LLMModelFlowType.VISION)
-
-
-def fetch_default_contextual_rag_model(
+def fetch_role_model(
     db_session: Session,
+    role: ModelRole,
 ) -> ModelConfiguration | None:
-    return fetch_default_model(db_session, LLMModelFlowType.CONTEXTUAL_RAG)
-
-
-def fetch_default_model(
-    db_session: Session,
-    flow_type: LLMModelFlowType,
-) -> ModelConfiguration | None:
-    model_config = db_session.scalar(
+    """The model that holds `role`, or None when the role is empty."""
+    return db_session.scalar(
         select(ModelConfiguration)
         .options(selectinload(ModelConfiguration.llm_provider))
-        .join(LLMModelFlow)
-        .where(
-            LLMModelFlow.llm_model_flow_type == flow_type,
-            LLMModelFlow.is_default == True,  # noqa: E712
+        .join(
+            ModelRoleAssignment,
+            ModelRoleAssignment.model_configuration_id == ModelConfiguration.id,
         )
+        .where(ModelRoleAssignment.role == role)
     )
-
-    return model_config
 
 
 def fetch_model_configuration_by_id(
@@ -712,6 +1884,59 @@ def fetch_model_configuration_by_id(
         .options(selectinload(ModelConfiguration.llm_provider))
         .where(ModelConfiguration.id == model_configuration_id)
     )
+
+
+def fetch_llm_providers_with_router_models(
+    db_session: Session,
+) -> list[LLMProviderModel]:
+    """Providers that own at least one router model configuration, each with
+    only its router rows loaded (`provider.model_configurations` is routers
+    only). For pickers offering a routing target without paging a whole
+    catalog."""
+    return list(
+        db_session.scalars(
+            select(LLMProviderModel)
+            .where(
+                LLMProviderModel.model_configurations.any(
+                    ModelConfiguration.is_router == True  # noqa: E712
+                )
+            )
+            .options(
+                selectinload(
+                    LLMProviderModel.model_configurations.and_(
+                        ModelConfiguration.is_router == True  # noqa: E712
+                    )
+                )
+            )
+            .order_by(LLMProviderModel.id)
+        )
+    )
+
+
+def mark_model_configuration_visible(
+    db_session: Session, model_configuration: ModelConfiguration
+) -> bool:
+    """Flip `is_visible` on and commit. False when it was already visible, so
+    the caller can skip downstream work like cache invalidation."""
+    if model_configuration.is_visible:
+        return False
+    model_configuration.is_visible = True
+    db_session.commit()
+    return True
+
+
+def require_router_model_configuration(
+    db_session: Session, model_configuration_id: int
+) -> ModelConfiguration:
+    model_configuration: ModelConfiguration | None = fetch_model_configuration_by_id(
+        db_session, model_configuration_id
+    )
+    if model_configuration is None or not model_configuration.is_router:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "Model routing requires a router model configuration.",
+        )
+    return model_configuration
 
 
 def fetch_llm_provider_view(
@@ -761,11 +1986,11 @@ def remove_llm_provider(
     # name or the provider id depending on the frontend writer, so match both.
     display_names = [provider.name] if provider.name else ["", str(provider.id)]
     db_session.execute(
-        update(User)
+        update(UserPreferences)
         .where(
             or_(
                 *(
-                    User.default_model.startswith(
+                    UserPreferences.default_model.startswith(
                         f"{display_name}__{provider.provider}__", autoescape=True
                     )
                     for display_name in display_names
@@ -789,17 +2014,6 @@ def remove_llm_provider(
         db_session.flush()
 
 
-def update_default_provider(
-    provider_id: int, model_name: str, db_session: Session
-) -> None:
-    _update_default_model(
-        db_session,
-        provider_id,
-        model_name,
-        LLMModelFlowType.CHAT,
-    )
-
-
 def update_default_vision_provider(
     provider_id: int, vision_model: str, db_session: Session
 ) -> None:
@@ -812,64 +2026,14 @@ def update_default_vision_provider(
     if provider is None:
         raise ValueError(f"LLM Provider with id={provider_id} does not exist")
 
-    if not model_supports_image_input(vision_model, provider.provider):
+    if not model_supports_image_input(
+        vision_model, provider.provider, provider.deployment_name
+    ):
         raise ValueError(
             f"Model '{vision_model}' for provider '{provider.provider} does not support image input"
         )
 
-    _update_default_model(
-        db_session=db_session,
-        provider_id=provider_id,
-        model=vision_model,
-        flow_type=LLMModelFlowType.VISION,
-    )
-
-
-def update_no_default_contextual_rag_provider(
-    db_session: Session,
-) -> None:
-    db_session.execute(
-        update(LLMModelFlow)
-        .where(
-            LLMModelFlow.llm_model_flow_type == LLMModelFlowType.CONTEXTUAL_RAG,
-            LLMModelFlow.is_default == True,  # noqa: E712
-        )
-        .values(is_default=False)
-    )
-    db_session.commit()
-
-
-def update_default_contextual_model(
-    db_session: Session,
-    enable_contextual_rag: bool,
-    model_configuration_id: int | None,
-) -> None:
-    """Sets or clears the default contextual RAG model.
-
-    Should be called whenever the PRESENT search settings change
-    (e.g. inline update or FUTURE → PRESENT swap).
-    """
-    if not enable_contextual_rag or model_configuration_id is None:
-        update_no_default_contextual_rag_provider(db_session=db_session)
-        return
-
-    model_config = db_session.get(ModelConfiguration, model_configuration_id)
-    if not model_config:
-        raise ValueError(f"model_configuration id={model_configuration_id} not found")
-
-    add_model_to_flow(
-        db_session=db_session,
-        model_configuration_id=model_config.id,
-        flow_type=LLMModelFlowType.CONTEXTUAL_RAG,
-    )
-    _update_default_model(
-        db_session=db_session,
-        provider_id=model_config.llm_provider_id,
-        model=model_config.name,
-        flow_type=LLMModelFlowType.CONTEXTUAL_RAG,
-    )
-
-    return
+    set_role_model(db_session, ModelRole.IMAGE_PROCESSING, provider_id, vision_model)
 
 
 def fetch_auto_mode_providers(db_session: Session) -> list[LLMProviderModel]:
@@ -882,109 +2046,142 @@ def fetch_auto_mode_providers(db_session: Session) -> list[LLMProviderModel]:
     return list(db_session.scalars(query).all())
 
 
+def set_model_visibility(
+    db_session: Session, provider: LLMProviderModel, visible_names: set[str]
+) -> int:
+    """Make exactly ``visible_names`` visible among the provider's models, and
+    hide the rest. Returns the number of models changed."""
+    shown = db_session.execute(
+        update(ModelConfiguration)
+        .where(
+            ModelConfiguration.llm_provider_id == provider.id,
+            ModelConfiguration.name.in_(visible_names),
+            ModelConfiguration.is_visible == False,  # noqa: E712
+        )
+        .values(is_visible=True)
+        .execution_options(synchronize_session="fetch")
+    )
+    hidden = db_session.execute(
+        update(ModelConfiguration)
+        .where(
+            ModelConfiguration.llm_provider_id == provider.id,
+            ModelConfiguration.name.not_in(visible_names),
+            ModelConfiguration.is_visible == True,  # noqa: E712
+            ~model_has_voice_flow(),
+        )
+        .values(is_visible=False)
+        .execution_options(synchronize_session="fetch")
+    )
+    changes = int(shown.rowcount) + int(hidden.rowcount)  # ty: ignore[unresolved-attribute]
+    db_session.commit()
+    if changes:
+        db_session.refresh(provider)
+    return changes
+
+
 def sync_auto_mode_models(
     db_session: Session,
     provider: LLMProviderModel,
-    llm_recommendations: LLMRecommendations,
+    released_model_names: list[str],
+    retired_model_names: set[str],
+    display_names: dict[str, str] | None = None,
 ) -> int:
-    """Sync models from GitHub config to a provider in Auto mode.
+    """Apply a lab's model releases and retirements to an auto-update provider.
 
-    In Auto mode, the model list and default are controlled by GitHub config.
-    The schema has:
-    - default_model: The default model config (always visible)
-    - additional_visible_models: List of additional visible models
+    Released models the provider does not have yet are added and selected.
+    Retired models are removed, unless they hold a default or back an image
+    generation config. A retired model an agent or contextual RAG uses is
+    hidden instead. The admin's selection of every other model and all
+    defaults stay as they are.
 
-    Admin only provides API credentials.
-
-    Args:
-        db_session: Database session
-        provider: LLM provider in Auto mode
-        github_config: Configuration from GitHub
-
-    Returns:
-        The number of changes made.
+    Returns the number of changes made.
     """
-    changes = 0
-
-    # Build the list of all visible models from the config
-    # All models in the config are visible (default + additional_visible_models)
-    recommended_visible_models = llm_recommendations.get_visible_models(
-        provider.provider
-    )
-    recommended_visible_model_names = [
-        model.name for model in recommended_visible_models
-    ]
-
-    # Get existing models
-    existing_models: dict[str, ModelConfiguration] = {
-        mc.name: mc
-        for mc in db_session.scalars(
-            select(ModelConfiguration).where(
+    existing_names = set(
+        db_session.scalars(
+            select(ModelConfiguration.name).where(
                 ModelConfiguration.llm_provider_id == provider.id
             )
         ).all()
-    }
+    )
 
-    # Mark models that are no longer in GitHub config as not visible
-    for model_name, model in existing_models.items():
-        if model_name not in recommended_visible_model_names:
-            if model.is_visible:
-                model.is_visible = False
-                changes += 1
-
-    # Add or update models from GitHub config
-    for model_config in recommended_visible_models:
-        if model_config.name in existing_models:
-            # Update existing model
-            existing = existing_models[model_config.name]
-            # Check each field for changes
-            updated = False
-            if existing.display_name != model_config.display_name:
-                existing.display_name = model_config.display_name
-                updated = True
-            # All models in the config are visible
-            if not existing.is_visible:
-                existing.is_visible = True
-                updated = True
-            if updated:
-                changes += 1
-        else:
-            # Add new model - all models from GitHub config are visible
-            insert_new_model_configuration__no_commit(
-                db_session=db_session,
-                llm_provider_id=provider.id,
-                model_name=model_config.name,
-                supported_flows=[LLMModelFlowType.CHAT],
-                is_visible=True,
-                max_input_tokens=None,
-                display_name=model_config.display_name,
-            )
-            changes += 1
-
-    # Update the default if this provider currently holds the global CHAT default.
-    # We flush (but don't commit) so that _update_default_model can see the new
-    # model rows, then commit everything atomically to avoid a window where the
-    # old default is invisible but still pointed-to.
-    db_session.flush()
-
-    recommended_default = llm_recommendations.get_default_model(provider.provider)
-    if recommended_default:
-        current_default = fetch_default_llm_model(db_session)
-
+    changes = 0
+    for model_name in released_model_names:
+        # A chat row never gains a voice model.
         if (
-            current_default
-            and current_default.llm_provider_id == provider.id
-            and current_default.name != recommended_default.name
+            model_name in existing_names
+            or voice_catalog_model(provider.provider, model_name) is not None
         ):
-            _update_default_model__no_commit(
-                db_session=db_session,
-                provider_id=provider.id,
-                model=recommended_default.name,
-                flow_type=LLMModelFlowType.CHAT,
+            continue
+        insert_new_model_configuration__no_commit(
+            db_session=db_session,
+            llm_provider_id=provider.id,
+            model_name=model_name,
+            supported_flows=list(
+                _model_protocol_flows(
+                    provider.provider, model_name, None, provider.purpose
+                )
+            ),
+            is_visible=True,
+            max_input_tokens=None,
+            display_name=(display_names or {}).get(model_name),
+        )
+        existing_names.add(model_name)
+        changes += 1
+
+    retired_names = existing_names & retired_model_names
+    if retired_names:
+        holds_a_role = (
+            select(ModelRoleAssignment.role)
+            .where(ModelRoleAssignment.model_configuration_id == ModelConfiguration.id)
+            .exists()
+        )
+        backs_image_generation = (
+            select(ImageGenerationConfig.model_configuration_id)
+            .where(
+                ImageGenerationConfig.model_configuration_id == ModelConfiguration.id
             )
-            changes += 1
+            .exists()
+        )
+        chosen_elsewhere = or_(
+            select(Persona.id)
+            .where(Persona.default_model_configuration_id == ModelConfiguration.id)
+            .exists(),
+            select(SearchSettings.id)
+            .where(
+                SearchSettings.contextual_rag_model_configuration_id
+                == ModelConfiguration.id
+            )
+            .exists(),
+        )
+        retired = (
+            ModelConfiguration.llm_provider_id == provider.id,
+            ModelConfiguration.name.in_(retired_names),
+            ~holds_a_role,
+            ~backs_image_generation,
+            ~model_has_voice_flow(),
+        )
+        # A model an agent or contextual RAG still uses is hidden, not removed.
+        hidden = db_session.execute(
+            update(ModelConfiguration)
+            .where(
+                *retired,
+                chosen_elsewhere,
+                ModelConfiguration.is_visible == True,  # noqa: E712
+            )
+            .values(is_visible=False)
+            .execution_options(synchronize_session="fetch")
+        )
+        changes += int(hidden.rowcount)  # ty: ignore[unresolved-attribute]
+        removed = db_session.execute(
+            delete(ModelConfiguration)
+            .where(*retired, ~chosen_elsewhere)
+            .execution_options(synchronize_session="fetch")
+        )
+        changes += int(removed.rowcount)  # ty: ignore[unresolved-attribute]
 
     db_session.commit()
+    if changes:
+        db_session.refresh(provider)
     return changes
 
 
@@ -998,7 +2195,6 @@ def create_new_flow_mapping__no_commit(
         .values(
             model_configuration_id=model_configuration_id,
             llm_model_flow_type=flow_type,
-            is_default=False,
         )
         .on_conflict_do_nothing()
         .returning(LLMModelFlow)
@@ -1021,6 +2217,82 @@ def create_new_flow_mapping__no_commit(
     return flow
 
 
+class NewModelConfiguration(BaseModel):
+    """One model row to insert, with the flows it supports."""
+
+    name: str
+    supported_flows: list[LLMModelFlowType]
+    is_visible: bool
+    max_input_tokens: int | None
+    display_name: str | None
+    custom_display_name: str | None = None
+    reasoning_effort_max: ReasoningEffort | None = None
+    reasoning_effort_default: ReasoningEffort | None = None
+    temperature_default: float | None = None
+    is_router: bool = False
+
+
+# Rows per INSERT. Keeps bind-parameter counts modest while tens of
+# thousands of models still take tens of statements, not thousands.
+_MODEL_INSERT_CHUNK = 1000
+
+
+def insert_new_model_configurations__no_commit(
+    db_session: Session,
+    llm_provider_id: int,
+    models: list[NewModelConfiguration],
+) -> dict[str, int]:
+    """Bulk-insert model rows and their flow rows, a few statements per
+    thousand models instead of several per model. Returns name -> id for the
+    rows actually inserted. Names this provider already stores are skipped
+    and get no flow rows."""
+    inserted: dict[str, int] = {}
+    for start in range(0, len(models), _MODEL_INSERT_CHUNK):
+        chunk = models[start : start + _MODEL_INSERT_CHUNK]
+        rows = db_session.execute(
+            insert(ModelConfiguration)
+            .values(
+                [
+                    {
+                        "llm_provider_id": llm_provider_id,
+                        "name": model.name,
+                        "is_visible": model.is_visible,
+                        "max_input_tokens": model.max_input_tokens,
+                        "display_name": model.display_name,
+                        "custom_display_name": model.custom_display_name,
+                        "supports_image_input": LLMModelFlowType.VISION
+                        in model.supported_flows,
+                        "reasoning_effort_max": model.reasoning_effort_max,
+                        "reasoning_effort_default": model.reasoning_effort_default,
+                        "temperature_default": model.temperature_default,
+                        "is_router": model.is_router,
+                    }
+                    for model in chunk
+                ]
+            )
+            .on_conflict_do_nothing()
+            .returning(ModelConfiguration.id, ModelConfiguration.name)
+        ).all()
+        inserted.update({name: model_id for model_id, name in rows})
+
+    flow_rows = [
+        {
+            "model_configuration_id": inserted[model.name],
+            "llm_model_flow_type": flow_type,
+        }
+        for model in models
+        if model.name in inserted
+        for flow_type in model.supported_flows
+    ]
+    for start in range(0, len(flow_rows), _MODEL_INSERT_CHUNK):
+        db_session.execute(
+            insert(LLMModelFlow)
+            .values(flow_rows[start : start + _MODEL_INSERT_CHUNK])
+            .on_conflict_do_nothing()
+        )
+    return inserted
+
+
 def insert_new_model_configuration__no_commit(
     db_session: Session,
     llm_provider_id: int,
@@ -1030,35 +2302,28 @@ def insert_new_model_configuration__no_commit(
     max_input_tokens: int | None,
     display_name: str | None,
     custom_display_name: str | None = None,
+    reasoning_effort_max: ReasoningEffort | None = None,
+    reasoning_effort_default: ReasoningEffort | None = None,
+    temperature_default: float | None = None,
 ) -> int | None:
-    result = db_session.execute(
-        insert(ModelConfiguration)
-        .values(
-            llm_provider_id=llm_provider_id,
-            name=model_name,
-            is_visible=is_visible,
-            max_input_tokens=max_input_tokens,
-            display_name=display_name,
-            custom_display_name=custom_display_name,
-            supports_image_input=LLMModelFlowType.VISION in supported_flows,
-        )
-        .on_conflict_do_nothing()
-        .returning(ModelConfiguration.id)
+    inserted = insert_new_model_configurations__no_commit(
+        db_session,
+        llm_provider_id,
+        [
+            NewModelConfiguration(
+                name=model_name,
+                supported_flows=supported_flows,
+                is_visible=is_visible,
+                max_input_tokens=max_input_tokens,
+                display_name=display_name,
+                custom_display_name=custom_display_name,
+                reasoning_effort_max=reasoning_effort_max,
+                reasoning_effort_default=reasoning_effort_default,
+                temperature_default=temperature_default,
+            )
+        ],
     )
-
-    model_config_id = result.scalar()
-
-    if not model_config_id:
-        return None
-
-    for flow_type in supported_flows:
-        create_new_flow_mapping__no_commit(
-            db_session=db_session,
-            model_configuration_id=model_config_id,
-            flow_type=flow_type,
-        )
-
-    return model_config_id
+    return inserted.get(model_name)
 
 
 def update_model_configuration__no_commit(
@@ -1069,6 +2334,9 @@ def update_model_configuration__no_commit(
     max_input_tokens: int | None,
     display_name: str | None,
     custom_display_name: str | None = None,
+    reasoning_effort_max: ReasoningEffort | None = None,
+    reasoning_effort_default: ReasoningEffort | None = None,
+    temperature_default: float | None = None,
 ) -> None:
     result = db_session.execute(
         update(ModelConfiguration)
@@ -1078,6 +2346,9 @@ def update_model_configuration__no_commit(
             display_name=display_name,
             custom_display_name=custom_display_name,
             supports_image_input=LLMModelFlowType.VISION in supported_flows,
+            reasoning_effort_max=reasoning_effort_max,
+            reasoning_effort_default=reasoning_effort_default,
+            temperature_default=temperature_default,
         )
         .where(ModelConfiguration.id == model_configuration_id)
         .returning(ModelConfiguration)
@@ -1094,10 +2365,21 @@ def update_model_configuration__no_commit(
         for flow_type in supported_flows
         if flow_type not in model_configuration.llm_model_flow_types
     }
+    # Without this filter an ordinary provider update deletes them, and the
+    # deployment default each one carries goes with it.
+    reconciled_flows = {
+        LLMModelFlowType.CHAT,
+        LLMModelFlowType.DECISION,
+        LLMModelFlowType.VISION,
+        LLMModelFlowType.REASONING,
+        # The upsert keeps a stored voice flow unless the save turns it off.
+        LLMModelFlowType.STT,
+        LLMModelFlowType.TTS,
+    }
     removed_flows = {
         flow_type
         for flow_type in model_configuration.llm_model_flow_types
-        if flow_type not in supported_flows
+        if flow_type not in supported_flows and flow_type in reconciled_flows
     }
 
     for flow_type in new_flows:
@@ -1116,67 +2398,112 @@ def update_model_configuration__no_commit(
         )
 
     db_session.flush()
+    # The writes above bypass the loaded collection; a later role check in this
+    # session must read the new flows.
+    db_session.expire(model_configuration, ["llm_model_flows"])
 
 
-def _update_default_model__no_commit(
+def apply_image_model_changes__no_commit(
     db_session: Session,
-    provider_id: int,
-    model: str,
-    flow_type: LLMModelFlowType,
+    llm_provider_id: int,
+    image_models: list[ImageModelRequest],
+) -> list[int]:
+    """Connects, disconnects and renames a provider's image models. Returns
+    the models it connected, in request order."""
+    configs = {
+        config.model_configuration.name: config
+        for config in get_image_generation_configs_for_provider(
+            db_session, llm_provider_id
+        )
+    }
+    connected: list[int] = []
+    for image_model in image_models:
+        name = image_model.name.strip()
+        config = configs.get(name)
+        renames = "custom_display_name" in image_model.model_fields_set
+        if not image_model.connected:
+            if config is not None:
+                unlink_image_generation_model__no_commit(db_session, config)
+        elif config is None:
+            config = link_image_generation_model__no_commit(
+                db_session=db_session,
+                image_provider_id=linked_image_provider_id(llm_provider_id, name),
+                llm_provider_id=llm_provider_id,
+                model_name=name,
+                custom_display_name=image_model.custom_display_name,
+            )
+            connected.append(config.model_configuration_id)
+        elif renames:
+            rename_image_generation_model__no_commit(
+                config, image_model.custom_display_name
+            )
+    db_session.flush()
+    return connected
+
+
+def apply_default_changes__no_commit(
+    db_session: Session,
+    default_changes: dict[ModelRole, DefaultModel | None],
 ) -> None:
-    result = db_session.execute(
-        select(ModelConfiguration, LLMModelFlow)
-        .join(
-            LLMModelFlow, LLMModelFlow.model_configuration_id == ModelConfiguration.id
-        )
-        .where(
-            ModelConfiguration.llm_provider_id == provider_id,
-            ModelConfiguration.name == model,
-            LLMModelFlow.llm_model_flow_type == flow_type,
-        )
-    ).first()
+    """Moves each listed role to its model, or clears it (None)."""
+    for role, new_model in default_changes.items():
+        if new_model is None:
+            clear_role__no_commit(db_session, role)
+        else:
+            set_role_model__no_commit(
+                db_session, role, new_model.provider_id, new_model.model_name
+            )
 
-    if not result:
-        raise ValueError(
-            f"Model '{model}' is not a valid model for provider_id={provider_id}"
-        )
 
-    model_config, new_default = result
-
-    # Clear existing default and set in an atomic operation
-    db_session.execute(
-        update(LLMModelFlow)
-        .where(
-            LLMModelFlow.llm_model_flow_type == flow_type,
-            LLMModelFlow.is_default == True,  # noqa: E712
-        )
-        .values(is_default=False)
+def set_role_model__no_commit(
+    db_session: Session,
+    role: ModelRole,
+    provider_id: int,
+    model_name: str,
+) -> None:
+    """Gives `role` to a provider's model, after checking that the model's
+    capabilities can service it."""
+    model_config = fetch_model_configuration_by_provider_id_and_name(
+        db_session, provider_id, model_name
     )
+    if model_config is None:
+        raise ValueError(
+            f"Model '{model_name}' is not a valid model for provider_id={provider_id}"
+        )
+    if not model_can_hold_role(set(model_config.llm_model_flow_types), role):
+        raise ValueError(
+            f"Model '{model_name}' cannot be the {role.value} model: it lacks "
+            "the capabilities that role needs"
+        )
+    db_session.execute(
+        insert(ModelRoleAssignment)
+        .values(role=role, model_configuration_id=model_config.id)
+        .on_conflict_do_update(
+            index_elements=[ModelRoleAssignment.role],
+            set_={"model_configuration_id": model_config.id},
+        )
+    )
+    if role in _VISIBLE_ROLES:
+        model_config.is_visible = True
 
-    new_default.is_default = True
-    model_config.is_visible = True
 
-
-def _update_default_model(
+def set_role_model(
     db_session: Session,
+    role: ModelRole,
     provider_id: int,
-    model: str,
-    flow_type: LLMModelFlowType,
+    model_name: str,
 ) -> None:
-    _update_default_model__no_commit(db_session, provider_id, model, flow_type)
+    set_role_model__no_commit(db_session, role, provider_id, model_name)
     db_session.commit()
 
 
-def add_model_to_flow(
-    db_session: Session,
-    model_configuration_id: int,
-    flow_type: LLMModelFlowType,
-) -> None:
-    # Function does nothing on conflict
-    create_new_flow_mapping__no_commit(
-        db_session=db_session,
-        model_configuration_id=model_configuration_id,
-        flow_type=flow_type,
+def clear_role__no_commit(db_session: Session, role: ModelRole) -> None:
+    """Leaves `role` empty, which turns its feature off."""
+    db_session.execute(
+        delete(ModelRoleAssignment).where(ModelRoleAssignment.role == role)
     )
 
+
+def clear_role(db_session: Session, role: ModelRole) -> None:
+    clear_role__no_commit(db_session, role)
     db_session.commit()

@@ -1,32 +1,59 @@
-from collections.abc import Generator
-
-from sqlalchemy.orm import Session
+from collections.abc import Callable, Generator
 
 from ee.onyx.db.search import create_search_query
 from ee.onyx.secondary_llm_flows.query_expansion import expand_keywords
-from ee.onyx.server.query_and_chat.models import SearchDocWithContent
-from ee.onyx.server.query_and_chat.models import SearchFullResponse
-from ee.onyx.server.query_and_chat.models import SendSearchQueryRequest
-from ee.onyx.server.query_and_chat.streaming_models import LLMSelectedDocsPacket
-from ee.onyx.server.query_and_chat.streaming_models import SearchDocsPacket
-from ee.onyx.server.query_and_chat.streaming_models import SearchErrorPacket
-from ee.onyx.server.query_and_chat.streaming_models import SearchQueriesPacket
-from onyx.context.search.models import BaseFilters
-from onyx.context.search.models import ChunkSearchRequest
-from onyx.context.search.models import InferenceChunk
-from onyx.context.search.pipeline import merge_individual_chunks
-from onyx.context.search.pipeline import search_pipeline
+from ee.onyx.server.query_and_chat.models import (
+    SearchDocWithContent,
+    SearchFullResponse,
+    SendSearchQueryRequest,
+)
+from ee.onyx.server.query_and_chat.streaming_models import (
+    LLMSelectedDocsPacket,
+    SearchDocsPacket,
+    SearchErrorPacket,
+    SearchQueriesPacket,
+)
+from onyx.context.search.forced_document_set import get_forced_document_set_names
+from onyx.context.search.models import (
+    BaseFilters,
+    ChunkSearchRequest,
+    InferenceChunk,
+    UserAccessFilters,
+)
+from onyx.context.search.pipeline import merge_individual_chunks, search_pipeline
+from onyx.context.search.preprocessing.access_filters import (
+    build_access_filters_for_user,
+)
+from onyx.context.search.utils import populate_file_ids_on_sections
+from onyx.db.document_set import require_document_set_access
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
 from onyx.db.models import User
 from onyx.db.search_settings import get_current_search_settings
 from onyx.document_index.factory import get_default_document_index
-from onyx.document_index.interfaces_new import DocumentIndex
-from onyx.llm.factory import get_default_llm
+from onyx.document_index.interfaces import DocumentIndex
+from onyx.federated_connectors.federated_retrieval import (
+    FederatedRetrievalInfo,
+    get_federated_retrieval_functions,
+)
+from onyx.llm.factory import get_default_llm, get_search_selection_llm
+from onyx.llm.interfaces import LLM
+from onyx.natural_language_processing.search_nlp_models import EmbeddingModel
 from onyx.secondary_llm_flows.document_filter import select_sections_for_expansion
 from onyx.tools.tool_implementations.search.search_utils import (
     weighted_reciprocal_rank_fusion,
 )
+from onyx.utils.audit import (
+    AuditAction,
+    AuditActor,
+    AuditOutcome,
+    actor_from_user,
+    document_id_fields,
+    emit_audit_event,
+)
+from onyx.utils.fleet_query_telemetry import QueryMode, telemetry_query
 from onyx.utils.logger import setup_logger
 from onyx.utils.threadpool_concurrency import run_functions_tuples_in_parallel
+from shared_configs.configs import MODEL_SERVER_HOST, MODEL_SERVER_PORT
 
 logger = setup_logger()
 
@@ -42,11 +69,15 @@ def _run_single_search(
     filters: BaseFilters | None,
     document_index: DocumentIndex,
     user: User,
-    db_session: Session,
+    acl_filters: UserAccessFilters,
+    embedding_model: EmbeddingModel | None,
+    federated_retrieval_infos: list[FederatedRetrievalInfo],
+    forced_document_set: list[str] | None,
     num_hits: int | None = None,
     hybrid_alpha: float | None = None,
 ) -> list[InferenceChunk]:
-    """Execute a single search query and return chunks."""
+    """Execute a single search query and return chunks. Uses only the
+    prefetched access data, so it holds no database session."""
     chunk_search_request = ChunkSearchRequest(
         query=query,
         user_selected_filters=filters,
@@ -59,14 +90,21 @@ def _run_single_search(
         document_index=document_index,
         user=user,
         persona_search_info=None,
-        db_session=db_session,
+        acl_filters=acl_filters,
+        embedding_model=embedding_model,
+        prefetched_federated_retrieval_infos=federated_retrieval_infos,
+        # Search UI is the only surface that enforces FORCED_DOCUMENT_SET_NAMES.
+        forced_document_set=forced_document_set,
     )
 
 
+@telemetry_query(mode=QueryMode.SEARCH)
 def stream_search_query(
     request: SendSearchQueryRequest,
     user: User,
-    db_session: Session,
+    primary_llm: LLM | None = None,
+    selection_llm_factory: Callable[[], LLM] | None = None,
+    audit_actor: AuditActor | None = None,
 ) -> Generator[
     SearchQueriesPacket | SearchDocsPacket | LLMSelectedDocsPacket | SearchErrorPacket,
     None,
@@ -75,11 +113,38 @@ def stream_search_query(
     """
     Core search function that yields streaming packets.
     Used by both streaming and non-streaming endpoints.
+
+    Reads search settings and access data in one short session, so the LLM
+    calls, the embedding and the index search hold no database connection.
     """
-    # Get document index.
-    search_settings = get_current_search_settings(db_session)
-    # This flow is for search so we do not get all indices.
-    document_index = get_default_document_index(search_settings, None, db_session)
+    filters = request.filters
+    with get_session_with_current_tenant() as db_session:
+        require_document_set_access(
+            db_session, filters.document_set if filters else None, user
+        )
+        search_settings = get_current_search_settings(db_session)
+        document_index = get_default_document_index(search_settings, None)
+        # A keyword-only search embeds nothing. Built in the session: it reads
+        # lazy search settings relationships.
+        embedding_model = (
+            None
+            if request.hybrid_alpha == 0.0
+            else EmbeddingModel.from_db_model(
+                search_settings=search_settings,
+                server_host=MODEL_SERVER_HOST,
+                server_port=MODEL_SERVER_PORT,
+            )
+        )
+        acl_filters = build_access_filters_for_user(user, db_session)
+        forced_document_set = get_forced_document_set_names(db_session)
+        federated_retrieval_infos = get_federated_retrieval_functions(
+            db_session=db_session,
+            user_id=user.id,
+            source_types=list(filters.source_type)
+            if filters and filters.source_type
+            else None,
+            document_set_names=filters.document_set if filters else None,
+        )
 
     # Determine queries to execute
     original_query = request.search_query
@@ -87,10 +152,11 @@ def stream_search_query(
 
     if request.run_query_expansion:
         try:
-            llm = get_default_llm()
+            if primary_llm is None:
+                primary_llm = get_default_llm()
             keyword_expansions = expand_keywords(
                 user_query=original_query,
-                llm=llm,
+                llm=primary_llm,
             )
             if keyword_expansions:
                 logger.debug(
@@ -105,12 +171,13 @@ def stream_search_query(
     all_executed_queries = [original_query] + keyword_expansions
 
     if not user.is_anonymous:
-        create_search_query(
-            db_session=db_session,
-            user_id=user.id,
-            query=request.search_query,
-            query_expansions=keyword_expansions if keyword_expansions else None,
-        )
+        with get_session_with_current_tenant() as db_session:
+            create_search_query(
+                db_session=db_session,
+                user_id=user.id,
+                query=request.search_query,
+                query_expansions=keyword_expansions or None,
+            )
 
     # Execute search(es)
     if not keyword_expansions:
@@ -120,7 +187,10 @@ def stream_search_query(
             filters=request.filters,
             document_index=document_index,
             user=user,
-            db_session=db_session,
+            acl_filters=acl_filters,
+            embedding_model=embedding_model,
+            federated_retrieval_infos=federated_retrieval_infos,
+            forced_document_set=forced_document_set,
             num_hits=request.num_hits,
             hybrid_alpha=request.hybrid_alpha,
         )
@@ -135,7 +205,10 @@ def stream_search_query(
                     request.filters,
                     document_index,
                     user,
-                    db_session,
+                    acl_filters,
+                    embedding_model,
+                    federated_retrieval_infos,
+                    forced_document_set,
                     request.num_hits,
                     request.hybrid_alpha,
                 ),
@@ -187,6 +260,8 @@ def stream_search_query(
 
     # Truncate to the requested number of hits
     sections = sections[: request.num_hits]
+    with get_session_with_current_tenant() as db_session:
+        populate_file_ids_on_sections(sections, db_session)
 
     # Apply LLM document selection if requested
     # num_docs_fed_to_llm_selection specifies how many sections to feed to the LLM for selection
@@ -203,14 +278,21 @@ def stream_search_query(
     llm_selection_failed = False
     if run_llm_selection and sections:
         try:
-            llm = get_default_llm()
+            if primary_llm is None:
+                primary_llm = get_default_llm()
+            selection_llm = (
+                selection_llm_factory()
+                if selection_llm_factory is not None
+                else get_search_selection_llm(fallback=primary_llm)
+            )
             sections_to_evaluate = sections[: request.num_docs_fed_to_llm_selection]
             selected_sections, _ = select_sections_for_expansion(
                 sections=sections_to_evaluate,
                 user_query=original_query,
-                llm=llm,
+                llm=selection_llm,
                 max_sections=TARGET_NUM_SECTIONS_FOR_LLM_SELECTION,
                 try_to_fill_to_max=True,
+                enforce_llm_input_budget=selection_llm is not primary_llm,
             )
             # Extract unique document IDs from selected sections (may be empty)
             llm_selected_doc_ids = list(
@@ -237,6 +319,25 @@ def stream_search_query(
         sections,
         include_content=request.include_content,
         is_internet=False,
+    )
+
+    emit_audit_event(
+        AuditAction.SEARCH_QUERY,
+        AuditOutcome.SUCCESS,
+        actor=audit_actor or actor_from_user(user),
+        extra={
+            "api": "search_page",
+            "query_expansion_count": len(keyword_expansions),
+            **document_id_fields(
+                "retrieved_document_ids", (doc.document_id for doc in search_docs)
+            ),
+            **(
+                document_id_fields("selected_document_ids", llm_selected_doc_ids)
+                if llm_selected_doc_ids
+                else {}
+            ),
+        },
+        query_text=original_query,
     )
 
     # Yield queries packet

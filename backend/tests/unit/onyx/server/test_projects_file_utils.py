@@ -4,9 +4,9 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import UploadFile
 
+from onyx.file_processing.file_types import OnyxFileExtensions, is_indexable_file_type
 from onyx.natural_language_processing import utils as nlp_utils
-from onyx.natural_language_processing.utils import BaseTokenizer
-from onyx.natural_language_processing.utils import count_tokens
+from onyx.natural_language_processing.utils import BaseTokenizer, count_tokens
 from onyx.server.features.projects import projects_file_utils as utils
 from onyx.server.settings.models import Settings
 
@@ -51,7 +51,7 @@ def _patch_common_dependencies(
     upload_size_mb: int = 1,
     token_threshold_k: int = 100,
 ) -> None:
-    monkeypatch.setattr(utils, "fetch_default_llm_model", lambda _db: None)
+    monkeypatch.setattr(utils, "fetch_role_model", lambda _db, _role: None)
     monkeypatch.setattr(utils, "get_tokenizer", lambda **_kwargs: _Tokenizer())
     monkeypatch.setattr(utils, "is_file_password_protected", lambda **_kwargs: False)
     monkeypatch.setattr(
@@ -111,6 +111,22 @@ def test_categorize_uploaded_files_accepts_size_under_limit(
 
     assert len(result.acceptable) == 1
     assert len(result.rejected) == 0
+
+
+def test_categorize_uploaded_files_rejects_file_with_no_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1)
+    monkeypatch.setattr(utils, "estimate_image_tokens_for_upload", lambda _upload: 10)
+
+    named = _make_upload("photo.png", size=50)
+    unnamed = _make_upload("", size=50)
+    result = utils.categorize_uploaded_files([unnamed, named], MagicMock())
+
+    assert result.acceptable == [named]
+    assert [(file.filename, file.reason) for file in result.rejected] == [
+        (utils.UNKNOWN_FILENAME, "File has no name")
+    ]
 
 
 def test_categorize_uploaded_files_uses_seek_fallback_when_upload_size_missing(
@@ -424,7 +440,7 @@ def test_categorize_text_under_token_limit_accepted(
     result = utils.categorize_uploaded_files([upload], MagicMock())
 
     assert len(result.acceptable) == 1
-    assert result.acceptable_file_to_token_count["ok.txt"] == 500
+    assert result.acceptable_token_counts == [500]
 
 
 # --- skip-indexing vs rejection by file type ---
@@ -443,7 +459,7 @@ def test_csv_over_token_threshold_accepted_skip_indexing(
 
     assert len(result.acceptable) == 1
     assert result.acceptable[0].filename == "large.csv"
-    assert "large.csv" in result.skip_indexing
+    assert result.acceptable_skip_indexing == [True]
     assert len(result.rejected) == 0
 
 
@@ -460,7 +476,7 @@ def test_csv_under_token_threshold_accepted_and_indexed(
 
     assert len(result.acceptable) == 1
     assert result.acceptable[0].filename == "small.csv"
-    assert "small.csv" not in result.skip_indexing
+    assert result.acceptable_skip_indexing == [False]
     assert len(result.rejected) == 0
 
 
@@ -479,3 +495,144 @@ def test_pdf_over_token_threshold_rejected(
     assert result.rejected[0].filename == "big.pdf"
     assert "1K token limit" in result.rejected[0].reason
     assert len(result.acceptable) == 0
+
+
+_IMAGE_BEARING_CASES = [
+    ("many_images.pdf", "count_pdf_embedded_images"),
+    ("many_images.docx", "count_docx_embedded_images"),
+]
+
+
+@pytest.mark.parametrize("filename, counter_name", _IMAGE_BEARING_CASES)
+def test_many_images_accepted_when_image_extraction_disabled(
+    monkeypatch: pytest.MonkeyPatch, filename: str, counter_name: str
+) -> None:
+    """With image extraction off, no image is ever decoded, so the embedded-image
+    caps do not apply and the (expensive) count is skipped."""
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000)
+    monkeypatch.setattr(
+        utils, "get_image_extraction_and_analysis_enabled", lambda: False
+    )
+    counter = MagicMock(return_value=utils.MAX_EMBEDDED_IMAGES_PER_FILE + 1)
+    monkeypatch.setattr(utils, counter_name, counter)
+    monkeypatch.setattr(utils, "extract_file_text", lambda **_kwargs: "some text")
+
+    upload = _make_upload(filename, size=100)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    assert result.rejected == []
+    assert result.acceptable == [upload]
+    counter.assert_not_called()
+
+
+@pytest.mark.parametrize("filename, counter_name", _IMAGE_BEARING_CASES)
+def test_many_images_rejected_when_image_extraction_enabled(
+    monkeypatch: pytest.MonkeyPatch, filename: str, counter_name: str
+) -> None:
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000)
+    monkeypatch.setattr(
+        utils, "get_image_extraction_and_analysis_enabled", lambda: True
+    )
+    counter = MagicMock(return_value=utils.MAX_EMBEDDED_IMAGES_PER_FILE + 1)
+    monkeypatch.setattr(utils, counter_name, counter)
+    monkeypatch.setattr(utils, "extract_file_text", lambda **_kwargs: "some text")
+
+    upload = _make_upload(filename, size=100)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    counter.assert_called_once()
+    assert result.acceptable == []
+    assert len(result.rejected) == 1
+    assert "too many embedded images" in result.rejected[0].reason
+
+
+@pytest.mark.parametrize("filename", ["scan.pdf", "scan.docx"])
+def test_no_text_rejected_with_image_processing_disabled_reason(
+    monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    """A scan-only document cannot be indexed when captioning is off; say why."""
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000)
+    monkeypatch.setattr(
+        utils, "get_image_extraction_and_analysis_enabled", lambda: False
+    )
+    monkeypatch.setattr(utils, "extract_file_text", lambda **_kwargs: "")
+
+    upload = _make_upload(filename, size=100)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    assert result.acceptable == []
+    assert len(result.rejected) == 1
+    assert "image processing is disabled" in result.rejected[0].reason
+
+
+# --- sandbox-only code files ---
+
+
+def test_sandbox_only_extensions_are_not_indexable() -> None:
+    assert not (
+        OnyxFileExtensions.SANDBOX_ONLY_EXTENSIONS
+        & OnyxFileExtensions.ALL_ALLOWED_EXTENSIONS
+    )
+    for extension in OnyxFileExtensions.SANDBOX_ONLY_EXTENSIONS:
+        assert not is_indexable_file_type(f"file{extension}", None, True)
+
+
+@pytest.mark.parametrize(
+    "filename", ["script.py", "app.ts", "run.sh", "main.go", "__init__.py"]
+)
+def test_code_file_accepted_and_skips_indexing(
+    monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000, token_threshold_k=1)
+    content = b"" if filename == "__init__.py" else b"print('hello')\n"
+
+    upload = _make_upload(filename, size=len(content), content=content)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    assert [f.filename for f in result.acceptable] == [filename]
+    assert result.acceptable_skip_indexing == [True]
+    assert result.acceptable_token_counts == [len(content)]
+    assert result.rejected == []
+    assert upload.file.tell() == 0
+
+
+def test_binary_code_extension_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # .ts is also the MPEG transport stream extension.
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000, token_threshold_k=1)
+    content = b"\x47\x00\x01\x02\xff\xfe"
+
+    upload = _make_upload("video.ts", size=len(content), content=content)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    assert result.acceptable == []
+    assert result.rejected[0].reason == "Unsupported file contents"
+
+
+def test_code_file_over_token_threshold_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_common_dependencies(monkeypatch, upload_size_mb=1000, token_threshold_k=1)
+    content = b"x" * 2000
+
+    upload = _make_upload("big.py", size=len(content), content=content)
+    result = utils.categorize_uploaded_files([upload], MagicMock())
+
+    assert result.acceptable == []
+    assert result.acceptable_skip_indexing == []
+    assert result.rejected[0].reason == "Exceeds 1K token limit"
+
+
+def test_an_empty_text_file_is_rejected_as_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_common_dependencies(monkeypatch)
+    monkeypatch.setattr(utils, "extract_file_text", lambda **_kwargs: "")
+
+    result = utils.categorize_uploaded_files(
+        [_make_upload("empty.txt", size=0, content=b"")], MagicMock()
+    )
+
+    assert result.acceptable == []
+    assert [(r.filename, r.reason) for r in result.rejected] == [
+        ("empty.txt", "File is empty")
+    ]

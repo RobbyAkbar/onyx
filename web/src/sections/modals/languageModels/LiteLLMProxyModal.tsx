@@ -1,8 +1,9 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useSWRConfig } from "swr";
 import { useFormikContext } from "formik";
-import { InputDivider } from "@opal/layouts";
+import { InputDivider, toast } from "@opal/layouts";
 import {
   LLMProviderFormProps,
   LLMProviderName,
@@ -13,7 +14,6 @@ import {
   useInitialValues,
   buildValidationSchema,
   BaseLLMFormValues,
-  mergeFetchedModelConfigurations,
 } from "@/sections/modals/languageModels/utils";
 import { submitProvider } from "@/sections/modals/languageModels/svc";
 import { LLMProviderConfiguredSource } from "@/lib/analytics/utils";
@@ -25,7 +25,6 @@ import {
   ModelAccessField,
   ModalWrapper,
 } from "@/sections/modals/languageModels/shared";
-import { toast } from "@/hooks/useToast";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
 
 const DEFAULT_API_BASE = "http://localhost:4000";
@@ -44,34 +43,31 @@ function LiteLLMProxyModalInternals({
   existingLlmProvider,
   isOnboarding,
 }: LiteLLMProxyModalInternalsProps) {
+  const t = useTranslations("admin.languageModels.modals");
+  const tPlaceholders = useTranslations("common.placeholders");
   const formikProps = useFormikContext<LiteLLMProxyModalValues>();
 
-  const isFetchDisabled =
-    !formikProps.values.api_base || !formikProps.values.api_key;
+  const canFetch =
+    !!formikProps.values.api_base && !!formikProps.values.api_key;
 
-  const handleFetchModels = async () => {
+  const handleFetchModels = async (signal: AbortSignal) => {
     const { models, error } = await fetchLiteLLMProxyModels({
       api_base: formikProps.values.api_base,
       api_key: formikProps.values.api_key,
       provider_id: existingLlmProvider?.id ?? undefined,
+      signal,
     });
     if (error) {
       throw new Error(error);
     }
-    formikProps.setFieldValue(
-      "model_configurations",
-      mergeFetchedModelConfigurations(
-        models,
-        formikProps.values.model_configurations
-      )
-    );
+    return models;
   };
 
   return (
     <>
       <APIBaseField
-        subDescription="The base URL for your LiteLLM Proxy server."
-        placeholder="https://your-litellm-proxy.com"
+        subDescription={t("liteLlmProxy.apiBaseField.description")}
+        placeholder={tPlaceholders("litellm.apiBase")}
       />
 
       <APIKeyField providerName="LiteLLM Proxy" />
@@ -86,7 +82,7 @@ function LiteLLMProxyModalInternals({
       <InputDivider />
       <ModelSelectionField
         shouldShowAutoUpdateToggle={false}
-        onRefetch={isFetchDisabled ? undefined : handleFetchModels}
+        onRefetch={canFetch ? handleFetchModels : undefined}
       />
 
       {!isOnboarding && (
@@ -107,6 +103,7 @@ export default function LiteLLMProxyModal({
   onSuccess,
   analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
 
@@ -121,7 +118,7 @@ export default function LiteLLMProxyModal({
     api_base: existingLlmProvider?.api_base ?? DEFAULT_API_BASE,
   } as LiteLLMProxyModalValues;
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiKey: true,
     apiBase: true,
   });
@@ -135,6 +132,7 @@ export default function LiteLLMProxyModal({
       validationSchema={validationSchema}
       onSubmit={async (values, { setSubmitting, setStatus }) => {
         await submitProvider({
+          t,
           analyticsSource:
             analyticsSource ??
             (isOnboarding
@@ -153,11 +151,6 @@ export default function LiteLLMProxyModal({
               await onSuccess();
             } else {
               await refreshLlmProviderCaches(mutate);
-              toast.success(
-                existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
-              );
             }
           },
         });

@@ -1,12 +1,11 @@
 """Tests for LLM provider model sync functionality."""
 
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from onyx.db.enums import LLMModelFlowType
-from onyx.db.llm import sync_model_configurations
+from onyx.db.enums import LLMModelFlowType, LLMProviderPurpose, ModelRole
+from onyx.db.llm import _model_protocol_flows, sync_model_configurations
 from onyx.server.manage.llm.models import SyncModelEntry
 
 
@@ -18,8 +17,179 @@ def _make_existing_model(name: str, flow_types: list[LLMModelFlowType]) -> Magic
     return model
 
 
+@pytest.mark.parametrize("stored", [None, {LLMModelFlowType.CHAT}])
+def test_custom_name_does_not_remove_chat_capability(
+    stored: set[LLMModelFlowType] | None,
+) -> None:
+    assert _model_protocol_flows(
+        "ollama", "instructor-chat", stored, LLMProviderPurpose.CHAT
+    ) == {LLMModelFlowType.CHAT}
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "vercel_ai_gateway"])
+def test_unselected_discovered_model_does_not_gain_chat_on_save(provider: str) -> None:
+    assert (
+        _model_protocol_flows(
+            provider, "vendor/evaluation", set(), LLMProviderPurpose.CHAT
+        )
+        == set()
+    )
+
+
+def test_decision_discovery_does_not_select_model() -> None:
+    assert _model_protocol_flows(
+        "openrouter",
+        "vendor/decision",
+        {LLMModelFlowType.CHAT},
+        LLMProviderPurpose.CHAT,
+    ) == {LLMModelFlowType.CHAT}
+
+
+def test_decision_row_keeps_decision_flow() -> None:
+    assert _model_protocol_flows(
+        "vercel_ai_gateway",
+        "openai/gpt-6-luna-decisions",
+        {LLMModelFlowType.DECISION},
+        LLMProviderPurpose.DECISION,
+    ) == {LLMModelFlowType.DECISION}
+
+
+def test_chat_row_never_keeps_other_sections_flows() -> None:
+    assert _model_protocol_flows(
+        "openai",
+        "gpt-6-luna",
+        {LLMModelFlowType.CHAT, LLMModelFlowType.DECISION, LLMModelFlowType.STT},
+        LLMProviderPurpose.CHAT,
+    ) == {LLMModelFlowType.CHAT}
+
+
+def test_voice_row_takes_only_voice_flows_from_the_catalog() -> None:
+    assert _model_protocol_flows(
+        "openai", "whisper-1", None, LLMProviderPurpose.VOICE
+    ) == {LLMModelFlowType.STT}
+    assert (
+        _model_protocol_flows("openai", "gpt-6-luna", None, LLMProviderPurpose.VOICE)
+        == set()
+    )
+
+
 class TestSyncModelConfigurations:
     """Tests for sync_model_configurations function."""
+
+    @pytest.mark.parametrize(
+        "purpose", [LLMProviderPurpose.DECISION, LLMProviderPurpose.VOICE]
+    )
+    def test_skips_rows_that_are_not_chat(self, purpose: LLMProviderPurpose) -> None:
+        provider = MagicMock()
+        provider.id = 1
+        provider.provider = "openrouter"
+        provider.model_configurations = []
+        provider.purpose = purpose
+        session = MagicMock()
+        with patch(
+            "onyx.db.llm.fetch_existing_llm_provider_by_id", return_value=provider
+        ):
+            result = sync_model_configurations(
+                session,
+                1,
+                [SyncModelEntry(name="vendor/chat", display_name="Chat")],
+            )
+        assert result == 0
+        session.execute.assert_not_called()
+        session.commit.assert_not_called()
+
+    def test_chat_row_skips_new_decision_only_models(self) -> None:
+        provider = MagicMock()
+        provider.id = 1
+        provider.provider = "openrouter"
+        provider.model_configurations = []
+        provider.purpose = LLMProviderPurpose.CHAT
+        session = MagicMock()
+        with patch(
+            "onyx.db.llm.fetch_existing_llm_provider_by_id", return_value=provider
+        ):
+            result = sync_model_configurations(
+                session,
+                1,
+                [
+                    SyncModelEntry(
+                        name="vendor/decision",
+                        display_name="Decision",
+                        supports_chat=False,
+                        supports_decisions=True,
+                    )
+                ],
+            )
+        assert result == 0
+        session.commit.assert_not_called()
+
+    def test_discovery_adds_chat_to_existing_decision_model(self) -> None:
+        provider = MagicMock()
+        provider.id = 1
+        provider.provider = "openrouter"
+        provider.model_configurations = [
+            _make_existing_model("vendor/dual", [LLMModelFlowType.DECISION])
+        ]
+        provider.purpose = LLMProviderPurpose.CHAT
+        session = MagicMock()
+        with patch(
+            "onyx.db.llm.fetch_existing_llm_provider_by_id", return_value=provider
+        ):
+            result = sync_model_configurations(
+                session,
+                1,
+                [
+                    SyncModelEntry(
+                        name="vendor/dual",
+                        display_name="Dual",
+                        supports_chat=True,
+                        supports_decisions=True,
+                    )
+                ],
+            )
+        assert result == 0
+        assert session.execute.call_count == 1
+        assert session.execute.call_args.args[0].compile().params == {
+            "model_configuration_id": 42,
+            "llm_model_flow_type": LLMModelFlowType.CHAT,
+        }
+        session.commit.assert_called_once()
+
+    def test_keeps_chat_capability_when_model_holds_chat_default(self) -> None:
+        provider = MagicMock()
+        provider.id = 1
+        provider.provider = "openrouter"
+        provider.model_configurations = [
+            _make_existing_model("vendor/decision", [LLMModelFlowType.CHAT])
+        ]
+        provider.purpose = LLMProviderPurpose.CHAT
+        session = MagicMock()
+        with (
+            patch(
+                "onyx.db.llm.fetch_existing_llm_provider_by_id",
+                return_value=provider,
+            ),
+            patch(
+                "onyx.db.llm.fetch_roles_by_model_id",
+                return_value={42: {ModelRole.CHAT}},
+            ),
+        ):
+            result = sync_model_configurations(
+                session,
+                1,
+                [
+                    SyncModelEntry(
+                        name="vendor/decision",
+                        display_name="Decision",
+                        supports_chat=False,
+                        supports_decisions=True,
+                    )
+                ],
+            )
+
+        assert result == 0
+        session.execute.assert_not_called()
+        session.commit.assert_not_called()
 
     def test_inserts_new_models(self) -> None:
         """Test that new models are inserted."""
@@ -27,6 +197,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = []
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -41,11 +212,17 @@ class TestSyncModelConfigurations:
                     supports_image_input=True,
                 ),
                 SyncModelEntry(
-                    name="gpt-4o",
-                    display_name="GPT-4o",
+                    name="gpt-6-sol",
+                    display_name="GPT-6 Sol",
                     max_input_tokens=128000,
                     supports_image_input=True,
                 ),
+            ]
+
+            # The bulk model insert returns the inserted (id, name) rows.
+            mock_session.execute.return_value.all.return_value = [
+                (1, "gpt-4"),
+                (2, "gpt-6-sol"),
             ]
 
             result = sync_model_configurations(
@@ -55,9 +232,8 @@ class TestSyncModelConfigurations:
             )
 
             assert result == 2  # Two new models
-            assert (
-                mock_session.execute.call_count == 2 * 3
-            )  # 2 models * (model insert + chat insert + vision insert)
+            # One bulk insert for the models, one for their flows.
+            assert mock_session.execute.call_count == 2
             mock_session.commit.assert_called_once()
 
     def test_skips_existing_models(self) -> None:
@@ -70,6 +246,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = [mock_existing_model]
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -84,12 +261,14 @@ class TestSyncModelConfigurations:
                     supports_image_input=True,
                 ),
                 SyncModelEntry(
-                    name="gpt-4o",  # New - should be inserted
-                    display_name="GPT-4o",
+                    name="gpt-6-sol",  # New - should be inserted
+                    display_name="GPT-6 Sol",
                     max_input_tokens=128000,
                     supports_image_input=True,
                 ),
             ]
+
+            mock_session.execute.return_value.all.return_value = [(2, "gpt-6-sol")]
 
             result = sync_model_configurations(
                 db_session=mock_session,
@@ -98,7 +277,8 @@ class TestSyncModelConfigurations:
             )
 
             assert result == 1  # Only one new model
-            assert mock_session.execute.call_count == 3
+            # One bulk insert for the new model, one for its flows.
+            assert mock_session.execute.call_count == 2
 
     def test_no_commit_when_no_new_models(self) -> None:
         """Test that commit is not called when nothing new or upgraded."""
@@ -109,6 +289,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = [mock_existing_model]
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -150,6 +331,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = []
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -166,6 +348,8 @@ class TestSyncModelConfigurations:
                 ),
             ]
 
+            mock_session.execute.return_value.all.return_value = [(1, "deepseek-r1")]
+
             result = sync_model_configurations(
                 db_session=mock_session,
                 provider_id=1,
@@ -173,8 +357,20 @@ class TestSyncModelConfigurations:
             )
 
             assert result == 1
-            # 1 model insert + 3 flow inserts (CHAT + VISION + REASONING)
-            assert mock_session.execute.call_count == 4
+            # One bulk insert for the model, one for its CHAT, VISION and
+            # REASONING flows.
+            assert mock_session.execute.call_count == 2
+            inserted_flow_types = {
+                value
+                for call in mock_session.execute.call_args_list
+                for key, value in call.args[0].compile().params.items()
+                if key.startswith("llm_model_flow_type")
+            }
+            assert inserted_flow_types == {
+                LLMModelFlowType.CHAT,
+                LLMModelFlowType.VISION,
+                LLMModelFlowType.REASONING,
+            }
             mock_session.commit.assert_called_once()
 
     def test_handles_missing_optional_fields(self) -> None:
@@ -182,6 +378,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = []
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -219,6 +416,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = [mock_existing_model]
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 
@@ -243,6 +441,43 @@ class TestSyncModelConfigurations:
             assert mock_session.execute.call_count == 1  # One VISION flow insert
             mock_session.commit.assert_called_once()
 
+    def test_marks_existing_model_as_router(self) -> None:
+        """An existing row gains is_router when the source newly reports it
+        (e.g. a row synced before router detection existed). Returns 0 new
+        models but commits the flag."""
+        mock_existing_model = _make_existing_model(
+            "openrouter/auto", [LLMModelFlowType.CHAT]
+        )
+        mock_existing_model.is_router = False
+
+        mock_provider = MagicMock()
+        mock_provider.id = 1
+        mock_provider.model_configurations = [mock_existing_model]
+        mock_provider.purpose = LLMProviderPurpose.CHAT
+
+        mock_session = MagicMock()
+
+        with patch(
+            "onyx.db.llm.fetch_existing_llm_provider_by_id", return_value=mock_provider
+        ):
+            models = [
+                SyncModelEntry(
+                    name="openrouter/auto",
+                    display_name="Auto Router",
+                    is_router=True,
+                ),
+            ]
+
+            result = sync_model_configurations(
+                db_session=mock_session,
+                provider_id=1,
+                models=models,
+            )
+
+            assert result == 0
+            assert mock_existing_model.is_router is True
+            mock_session.commit.assert_called_once()
+
     def test_does_not_remove_flows(self) -> None:
         """Capability flags are only added, never removed: a model that already
         has VISION keeps it even if the source omits it this fetch."""
@@ -253,6 +488,7 @@ class TestSyncModelConfigurations:
         mock_provider = MagicMock()
         mock_provider.id = 1
         mock_provider.model_configurations = [mock_existing_model]
+        mock_provider.purpose = LLMProviderPurpose.CHAT
 
         mock_session = MagicMock()
 

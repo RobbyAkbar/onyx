@@ -14,6 +14,10 @@ class LlmProviderNames(str, Enum):
     """
 
     OPENAI = "openai"
+    TYPESAFE = "typesafe"
+    ZOOM_AI = "zoom_ai"
+    AZURE_SPEECH = "azure_speech"
+    ELEVENLABS = "elevenlabs"
     ANTHROPIC = "anthropic"
     GOOGLE = "google"
     BEDROCK = "bedrock"
@@ -21,6 +25,7 @@ class LlmProviderNames(str, Enum):
     VERTEX_AI = "vertex_ai"
     OPENROUTER = "openrouter"
     AZURE = "azure"
+    OLLAMA = "ollama"
     OLLAMA_CHAT = "ollama_chat"
     LM_STUDIO = "lm_studio"
     MISTRAL = "mistral"
@@ -28,6 +33,9 @@ class LlmProviderNames(str, Enum):
     BIFROST = "bifrost"
     OPENAI_COMPATIBLE = "openai_compatible"
     NEBIUS_TOKENFACTORY = "nebius_tokenfactory"
+    PORTKEY = "portkey"
+    VERCEL_AI_GATEWAY = "vercel_ai_gateway"
+    TRUEFOUNDRY = "truefoundry"
 
     def __str__(self) -> str:
         """Needed so things like:
@@ -37,7 +45,24 @@ class LlmProviderNames(str, Enum):
         return self.value
 
 
+# Providers that serve only speech to text and text to speech, never chat.
+VOICE_ONLY_PROVIDER_NAMES: frozenset[str] = frozenset(
+    {LlmProviderNames.AZURE_SPEECH.value, LlmProviderNames.ELEVENLABS.value}
+)
+
+# Models per provider in the user-facing listing and per page of
+# /llm/provider/{id}/models. Bounds the response for providers that sync
+# tens of thousands of models.
+LLM_PROVIDER_MODEL_PAGE_SIZE = 50
+
+# Characters per token, for bounds that need no tokenizer.
+APPROX_CHARS_PER_TOKEN = 4
+
 WELL_KNOWN_PROVIDER_NAMES = [
+    LlmProviderNames.TYPESAFE,
+    LlmProviderNames.ZOOM_AI,
+    LlmProviderNames.AZURE_SPEECH,
+    LlmProviderNames.ELEVENLABS,
     LlmProviderNames.OPENAI,
     LlmProviderNames.ANTHROPIC,
     LlmProviderNames.VERTEX_AI,
@@ -50,11 +75,18 @@ WELL_KNOWN_PROVIDER_NAMES = [
     LlmProviderNames.BIFROST,
     LlmProviderNames.OPENAI_COMPATIBLE,
     LlmProviderNames.NEBIUS_TOKENFACTORY,
+    LlmProviderNames.PORTKEY,
+    LlmProviderNames.VERCEL_AI_GATEWAY,
+    LlmProviderNames.TRUEFOUNDRY,
 ]
 
 
 # Proper capitalization for known providers and vendors
 PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    LlmProviderNames.TYPESAFE: "TypeSafe AI",
+    LlmProviderNames.ZOOM_AI: "Zoom AI Services",
+    LlmProviderNames.AZURE_SPEECH: "Azure Speech",
+    LlmProviderNames.ELEVENLABS: "ElevenLabs",
     LlmProviderNames.OPENAI: "OpenAI",
     LlmProviderNames.ANTHROPIC: "Anthropic",
     LlmProviderNames.GOOGLE: "Google",
@@ -63,13 +95,16 @@ PROVIDER_DISPLAY_NAMES: dict[str, str] = {
     LlmProviderNames.VERTEX_AI: "Vertex AI",
     LlmProviderNames.OPENROUTER: "OpenRouter",
     LlmProviderNames.AZURE: "Azure",
-    "ollama": "Ollama",
+    LlmProviderNames.OLLAMA: "Ollama",
     LlmProviderNames.OLLAMA_CHAT: "Ollama",
     LlmProviderNames.LM_STUDIO: "LM Studio",
     LlmProviderNames.LITELLM_PROXY: "LiteLLM Proxy",
     LlmProviderNames.BIFROST: "Bifrost",
     LlmProviderNames.OPENAI_COMPATIBLE: "OpenAI-Compatible",
     LlmProviderNames.NEBIUS_TOKENFACTORY: "Nebius TokenFactory",
+    LlmProviderNames.PORTKEY: "Portkey",
+    LlmProviderNames.VERCEL_AI_GATEWAY: "Vercel AI Gateway",
+    LlmProviderNames.TRUEFOUNDRY: "TrueFoundry",
     "groq": "Groq",
     "anyscale": "Anyscale",
     "deepseek": "DeepSeek",
@@ -162,7 +197,49 @@ AGGREGATOR_PROVIDERS: set[str] = {
     LlmProviderNames.BIFROST,
     LlmProviderNames.OPENAI_COMPATIBLE,
     LlmProviderNames.NEBIUS_TOKENFACTORY,
+    LlmProviderNames.PORTKEY,
+    LlmProviderNames.VERCEL_AI_GATEWAY,
+    LlmProviderNames.TRUEFOUNDRY,
 }
+
+# Providers whose model catalog lists the models they release. Only these
+# offer auto-update; other aggregators and proxies have no set list.
+AUTO_UPDATE_PROVIDERS: frozenset[str] = frozenset(
+    {
+        LlmProviderNames.OPENAI,
+        LlmProviderNames.ANTHROPIC,
+        LlmProviderNames.VERTEX_AI,
+    }
+)
+
+# Dynamic providers fetch models directly from source APIs (not LiteLLM).
+
+# A subset of AGGREGATOR_PROVIDERS.
+DYNAMIC_LLM_PROVIDERS: frozenset[str] = frozenset(
+    {
+        LlmProviderNames.OPENROUTER,
+        LlmProviderNames.BEDROCK,
+        LlmProviderNames.OLLAMA_CHAT,
+        LlmProviderNames.LM_STUDIO,
+        LlmProviderNames.BIFROST,
+        LlmProviderNames.OPENAI_COMPATIBLE,
+        LlmProviderNames.TRUEFOUNDRY,
+    }
+)
+
+# Providers whose `available-models` endpoint reads a context limit from the
+# source API and persists it as `max_input_tokens`. Those values are
+# authoritative and must never be second-guessed against LiteLLM's model map.
+# Nebius TokenFactory, Portkey, and Vercel AI Gateway do this without being
+# dynamic providers, so this is deliberately a superset of
+# DYNAMIC_LLM_PROVIDERS rather than a reuse.
+SOURCE_API_CONTEXT_LIMIT_PROVIDERS: frozenset[str] = DYNAMIC_LLM_PROVIDERS | frozenset(
+    {
+        LlmProviderNames.NEBIUS_TOKENFACTORY,
+        LlmProviderNames.PORTKEY,
+        LlmProviderNames.VERCEL_AI_GATEWAY,
+    }
+)
 
 # Model family name mappings for display name generation
 # Used by Bedrock display name generator

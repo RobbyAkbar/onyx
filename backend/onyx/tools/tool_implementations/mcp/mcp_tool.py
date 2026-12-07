@@ -1,40 +1,77 @@
 import json
+import time
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
-from mcp.client.auth import OAuthClientProvider
+from pydantic import JsonValue
 
-from onyx.chat.emitter import Emitter
+from onyx.agents.tools import PendingToolInput, ToolInvocation
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.models import SearchDoc
-from onyx.context.search.models import SearchDocsResponse
-from onyx.db.enums import MCPAuthenticationType
+from onyx.context.search.models import SearchDoc, SearchDocsResponse
 from onyx.db.enums import MCPTransport
-from onyx.db.models import MCPConnectionConfig
-from onyx.db.models import MCPServer
-from onyx.server.query_and_chat.placement import Placement
-from onyx.server.query_and_chat.streaming_models import CustomToolDelta
-from onyx.server.query_and_chat.streaming_models import CustomToolStart
-from onyx.server.query_and_chat.streaming_models import Packet
-from onyx.server.query_and_chat.streaming_models import SearchToolDocumentsDelta
-from onyx.server.query_and_chat.streaming_models import SearchToolQueriesDelta
-from onyx.server.query_and_chat.streaming_models import SearchToolStart
-from onyx.tools.interface import Tool
-from onyx.tools.models import CustomToolCallSummary
-from onyx.tools.models import MCPToolOverrideKwargs
-from onyx.tools.models import ToolResponse
-from onyx.tools.tool_implementations.mcp.mcp_client import call_mcp_tool
-from onyx.tools.tool_name import sanitize_tool_name
+from onyx.integrations.call_credentials import (
+    credentials_near_expiry,
+    mark_credential_rejected,
+    mcp_oauth_provider,
+    resolve_fresh_call_credentials,
+)
+from onyx.integrations.connection_models import ConnectionState
+from onyx.integrations.connections import ConnectionProblem
+from onyx.integrations.models import CallCredentials
+from onyx.llm.cancellation import AgentCancelled
+from onyx.llm.models import ToolDefinition, ToolResult
+from onyx.server.features.mcp.client import (
+    call_mcp_tool,
+    has_auth_rejection_response,
+    has_unauthorized_response,
+    http_status,
+    is_unreachable_error,
+    process_mcp_result,
+)
+from onyx.server.features.mcp.models import (
+    DENYLISTED_MCP_HEADERS,
+    MCPServerConnection,
+    merge_mcp_headers,
+)
+from onyx.server.features.mcp.oauth import MCPReauthenticationRequired
+from onyx.server.metrics.mcp_client import record_mcp_client_tool_outcome
+from onyx.server.metrics.mcp_common import MCPToolCallStatus
+from onyx.tools.interface import CITATIONS_PER_TOOL_CALL, Tool
+from onyx.tools.models import (
+    CUSTOM_TOOL_ERROR_RESPONSE_TYPE,
+    CodeModeExposure,
+    CodeModeFunctionName,
+    CodeModeResultKind,
+    CodeModeResultSpec,
+    CustomToolCallSummary,
+    IntegrationActionRef,
+    ToolApprovalScope,
+    ToolContext,
+)
+from onyx.tools.ordering import ToolRank
+from onyx.tools.tool_implementations.api_app.connect_tool import (
+    ask_to_connect_or,
+    card_can_connect,
+)
+from onyx.tools.tool_implementations.http_request import failed_tool_result
+from onyx.tools.tool_name import normalize_external_tool_name, sanitize_tool_name
+from onyx.utils.fleet_query_telemetry import CURRENT_QUERY_OBSERVATION
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
-# Headers that cannot be overridden by user requests to prevent security issues
-# Host header is particularly critical - it can be used for Host Header Injection attacks
-# to route requests to unintended internal servers
-DENYLISTED_MCP_HEADERS = {
-    "host",  # Prevents Host Header Injection attacks
-}
+_AUTH_ERROR_INDICATORS = (
+    "401",
+    "unauthorized",
+    "authentication",
+    "forbidden",
+    "access denied",
+    "invalid token",
+    "invalid api key",
+    "invalid credentials",
+    "please reconnect to the server",
+)
 
 # Prefix used for document ids of citable documents surfaced from MCP tool results.
 MCP_DOC_ID_PREFIX = "MICROO_MCP_DOC_"
@@ -50,16 +87,19 @@ MCP_DOC_BLURB_MAX_CHARS = 400
 #     server_name: str
 
 
-def _normalize_parameters_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
-    # Azure OpenAI rejects object schemas that omit `properties` with
-    # "object schema missing properties". MCP servers (e.g. AWS Knowledge MCP's
-    # aws___list_regions) may legally return `{"type": "object"}` with no
-    # properties for zero-arg tools, so seed `properties: {}` ourselves.
-    if not schema:
-        return {"type": "object", "properties": {}}
-    if schema.get("type", "object") == "object" and "properties" not in schema:
-        return {**schema, "type": "object", "properties": {}}
-    return schema
+def _reject_non_finite_number(constant: str) -> float:
+    raise ValueError(f"Non-finite JSON number: {constant}")
+
+
+def _tool_result_value(text: str) -> JsonValue:
+    """The server's text, parsed when it is a JSON object or array, so the
+    result is JSON-encoded once rather than as an escaped string inside JSON.
+    Any other text, including a JSON scalar, stays a string."""
+    try:
+        parsed = json.loads(text, parse_constant=_reject_non_finite_number)
+    except (ValueError, RecursionError):
+        return text
+    return parsed if isinstance(parsed, dict | list) else text
 
 
 def _coerce_metadata(value: Any) -> dict[str, str | list[str]]:
@@ -85,43 +125,188 @@ def _parse_updated_at(value: Any) -> datetime | None:
         return None
 
 
-class MCPTool(Tool[None]):
-    """Tool implementation for MCP (Model Context Protocol) servers"""
+def citable_documents_result(
+    tool_result: Any,
+    *,
+    arguments: dict[str, Any],
+    context: ToolContext,
+    call_index: int,
+) -> ToolResult | None:
+    """Surface a document-shaped MCP result as citable SearchDocs.
+
+    Expects the tool result to be (or contain) JSON of the form
+    ``{"documents": [{"id", "title", "content", "url"?, "updated_at"?,
+    "metadata"?}, ...]}``. Returns None when the result is not
+    document-shaped so the caller falls back to the raw JSON result.
+
+    A document already cited in the conversation keeps its number, so a
+    repeated search does not leave the model citing a dangling [N]. New
+    documents draw from this call's reserved block of numbers, so parallel
+    calls in one step cannot collide. The ``SearchDocsResponse`` details make
+    the agent add the documents to its citations and sources
+    (``tool_result_sources``), and the renderer shows them as documents, live
+    and on reload.
+    """
+    if isinstance(tool_result, str):
+        try:
+            parsed = json.loads(tool_result)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    elif isinstance(tool_result, dict):
+        parsed = tool_result
+    else:
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+    raw_documents = parsed.get("documents")
+    if not isinstance(raw_documents, list) or not raw_documents:
+        return None
+
+    seen: dict[str, int] = {
+        document_id: number for number, document_id in context.citation_mapping.items()
+    }
+    next_number = context.next_citation_num + CITATIONS_PER_TOOL_CALL * call_index
+    search_docs: list[SearchDoc] = []
+    citation_mapping: dict[int, str] = {}
+    sections: list[str] = []
+
+    for raw in raw_documents:
+        if not isinstance(raw, dict):
+            continue
+        doc_id = raw.get("id")
+        title = raw.get("title")
+        content = raw.get("content")
+        # Required fields; skip malformed entries rather than failing the tool.
+        if not doc_id or not title or content is None:
+            continue
+
+        document_id = f"{MCP_DOC_ID_PREFIX}{doc_id}"
+        if document_id in {doc.document_id for doc in search_docs}:
+            continue
+        content_str = str(content)
+        number = seen.get(document_id)
+        if number is None:
+            number = next_number
+            next_number += 1
+            seen[document_id] = number
+
+        search_docs.append(
+            SearchDoc(
+                document_id=document_id,
+                chunk_ind=0,
+                semantic_identifier=str(title),
+                link=raw.get("url") or None,
+                blurb=content_str[:MCP_DOC_BLURB_MAX_CHARS],
+                source_type=DocumentSource.NOT_APPLICABLE,
+                boost=0,
+                hidden=False,
+                metadata=_coerce_metadata(raw.get("metadata")),
+                score=None,
+                match_highlights=[],
+                updated_at=_parse_updated_at(raw.get("updated_at")),
+                is_internet=False,
+            )
+        )
+        citation_mapping[number] = document_id
+        # Surface the raw `id` so the model can reference this document in
+        # follow-up tool calls (e.g. fetching its summary / full content).
+        sections.append(f"[{number}] {title} (id: {doc_id})\n{content_str}")
+
+    if not search_docs:
+        return None
+
+    # The tool's string arguments (e.g. `question`) show as query chips.
+    queries = [
+        value.strip()
+        for value in arguments.values()
+        if isinstance(value, str) and value.strip()
+    ]
+    return ToolResult(
+        content="\n\n".join(sections),
+        details=SearchDocsResponse(
+            queries=queries,
+            search_docs=search_docs,
+            citation_mapping=citation_mapping,
+            displayed_docs=search_docs,
+        ),
+    )
+
+
+def _normalize_parameters_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    # Azure OpenAI rejects object schemas that omit `properties` with
+    # "object schema missing properties". MCP servers (e.g. AWS Knowledge MCP's
+    # aws___list_regions) may legally return `{"type": "object"}` with no
+    # properties for zero-arg tools, so seed `properties: {}` ourselves.
+    if not schema:
+        return {"type": "object", "properties": {}}
+    if schema.get("type", "object") == "object" and "properties" not in schema:
+        return {**schema, "type": "object", "properties": {}}
+    return schema
+
+
+class MCPTool(Tool):
+    """One tool of an MCP server integration. A call sends the credential
+    that construction resolved, and resolves it again when its token is near
+    expiry or ``oauth_server`` is set. ``oauth_server`` lets the MCP SDK
+    refresh an OAuth2 token during the call."""
+
+    counts_as_action_call = True
+
+    rank = ToolRank.INTEGRATION
 
     def __init__(
         self,
-        tool_id: int,
-        emitter: Emitter,
-        mcp_server: MCPServer,  # TODO: these should be basemodels instead of db objects
+        *,
+        integration_id: int,
+        integration_name: str,
+        integration_description: str | None,
+        server_url: str,
+        transport: MCPTransport | None,
         tool_name: str,
         tool_description: str,
         tool_definition: dict[str, Any],
-        connection_config: MCPConnectionConfig | None = None,
-        user_email: str = "",
-        user_id: str = "",
-        user_oauth_token: str | None = None,
+        acting_user_id: UUID | None,
+        credentials: CallCredentials,
+        oauth_server: MCPServerConnection | None = None,
+        output_schema: dict[str, JsonValue] | None = None,
         additional_headers: dict[str, str] | None = None,
+        approval: ToolApprovalScope | None = None,
+        emit_documents: bool = False,
     ) -> None:
-        super().__init__(emitter=emitter)
-
-        self._id = tool_id
-        self.mcp_server = mcp_server
-        self.connection_config = connection_config
-        self.user_email = user_email
-        self._user_id = user_id
-        self._user_oauth_token = user_oauth_token
+        self.approval = approval
+        # The server opted in: document-shaped results become citable SearchDocs.
+        self.emit_documents = emit_documents
+        self.integration_action = IntegrationActionRef(
+            integration_id=integration_id, action=tool_name
+        )
+        self._integration_id = integration_id
+        self._integration_name = integration_name
+        self._integration_description = integration_description
+        self._server_url = server_url
+        self._transport = transport
+        self._acting_user_id = acting_user_id
+        self._credentials = credentials
+        self._oauth_server = oauth_server
         self._additional_headers = additional_headers or {}
+        self._awaits_reconnect = False
 
         self._mcp_tool_name = tool_name
-        self._name = tool_name  # NOTE: this may change in _disambiguate_mcp_tool_names
+        self._name = normalize_external_tool_name(
+            self.code_mode_function_name.qualified
+        )
         self._tool_definition = tool_definition
+        self._output_schema = output_schema
         self._description = tool_description
         self._display_name = tool_definition.get("displayName", tool_name)
-        self._llm_name = sanitize_tool_name(f"mcp_{mcp_server.name}_{tool_name}")
 
     @property
-    def id(self) -> int:
-        return self._id
+    def id(self) -> int | None:
+        return None
+
+    @property
+    def code_mode_exposure(self) -> CodeModeExposure:
+        return CodeModeExposure.DEFERRED
 
     @property
     def name(self) -> str:
@@ -135,402 +320,256 @@ class MCPTool(Tool[None]):
     def display_name(self) -> str:
         return self._display_name
 
-    def use_disambiguated_name(self) -> None:
-        self._name = self._llm_name
+    @property
+    def code_mode_function_name(self) -> CodeModeFunctionName:
+        return CodeModeFunctionName(
+            name=self._mcp_tool_name,
+            namespace=f"mcp__{self._integration_id}__{sanitize_tool_name(self._integration_name)}",
+            namespace_description=self._integration_description,
+        )
 
-    def tool_definition(self) -> dict:
+    @property
+    def code_mode_result(self) -> CodeModeResultSpec:
+        return CodeModeResultSpec(
+            kind=CodeModeResultKind.MCP,
+            output_schema=self._output_schema,
+            returns=None
+            if self._output_schema is not None
+            else "The server's result. Structured content and JSON objects or "
+            "arrays arrive parsed; other output arrives as a string. Print a small "
+            "sample first if the shape is unknown.",
+        )
+
+    def tool_definition(self) -> ToolDefinition:
         """Return the tool definition from the MCP server"""
-        # Convert MCP tool definition to OpenAI function calling format
-        return {
-            "type": "function",
-            "function": {
-                "name": self._name,
-                "description": self._description,
-                "parameters": _normalize_parameters_schema(self._tool_definition),
-            },
-        }
-
-    def emit_start(self, placement: Placement) -> None:
-        # Citeable servers defer the start packet to run(): only there do we know
-        # whether the result is document-shaped (→ search UI: SearchToolStart) or
-        # not (→ custom-tool UI: CustomToolStart). Emitting CustomToolStart here
-        # would lock the step into the custom-tool renderer.
-        if self.mcp_server.emit_documents:
-            return
-        self.emitter.emit(
-            Packet(
-                placement=placement,
-                obj=CustomToolStart(tool_name=self._name),
-            )
+        return ToolDefinition(
+            name=self._name,
+            description=self._description,
+            parameters=_normalize_parameters_schema(self._tool_definition),
         )
 
-    def _emit_deferred_custom_start(self, placement: Placement) -> None:
-        """Emit CustomToolStart for the non-document (custom-tool) fallback paths.
-
-        Needed because emit_start() is a no-op for citeable servers, so the raw
-        JSON / error paths must open their own custom-tool step.
-        """
-        if self.mcp_server.emit_documents:
-            self.emitter.emit(
-                Packet(
-                    placement=placement,
-                    obj=CustomToolStart(tool_name=self._name),
-                )
-            )
-
-    def _build_citable_documents_response(
-        self,
-        tool_result: Any,
-        starting_citation_num: int,
-        placement: Placement,
-        queries: list[str] | None = None,
-        existing_citation_mapping: dict[str, int] | None = None,
-    ) -> ToolResponse | None:
-        """Surface a document-shaped MCP result as citable SearchDocs.
-
-        Expects the tool result to be (or contain) JSON of the form
-        ``{"documents": [{"id", "title", "content", "url"?, "updated_at"?,
-        "metadata"?}, ...]}``. Returns None when the result is not
-        document-shaped so the caller falls back to the raw JSON path.
-        """
-        if isinstance(tool_result, str):
-            try:
-                parsed = json.loads(tool_result)
-            except (json.JSONDecodeError, ValueError):
-                return None
-        elif isinstance(tool_result, dict):
-            parsed = tool_result
-        else:
-            return None
-
-        if not isinstance(parsed, dict):
-            return None
-        raw_documents = parsed.get("documents")
-        if not isinstance(raw_documents, list) or not raw_documents:
-            return None
-
-        search_docs: list[SearchDoc] = []
-        citation_mapping: dict[int, str] = {}
-        llm_sections: list[str] = []
-        # document_id -> citation number already assigned earlier in this turn; reused
-        # so a repeated search doesn't mint a new number for the same document (which
-        # the model would then cite as a dangling [N] absent from the final mapping).
-        seen: dict[str, int] = dict(existing_citation_mapping or {})
-        next_citation_num = starting_citation_num
-
-        for raw in raw_documents:
-            if not isinstance(raw, dict):
-                continue
-            doc_id = raw.get("id")
-            title = raw.get("title")
-            content = raw.get("content")
-            # Required fields; skip malformed entries rather than failing the tool.
-            if not doc_id or not title or content is None:
-                continue
-
-            document_id = f"{MCP_DOC_ID_PREFIX}{doc_id}"
-            url = raw.get("url") or None
-            content_str = str(content)
-
-            # Reuse this document's existing citation number if it was already cited in
-            # this turn; otherwise assign the next fresh number.
-            citation_num = seen.get(document_id)
-            if citation_num is None:
-                citation_num = next_citation_num
-                next_citation_num += 1
-                seen[document_id] = citation_num
-
-            search_docs.append(
-                SearchDoc(
-                    document_id=document_id,
-                    chunk_ind=0,
-                    semantic_identifier=str(title),
-                    link=url,
-                    blurb=content_str[:MCP_DOC_BLURB_MAX_CHARS],
-                    source_type=DocumentSource.NOT_APPLICABLE,
-                    boost=0,
-                    hidden=False,
-                    metadata=_coerce_metadata(raw.get("metadata")),
-                    score=None,
-                    match_highlights=[],
-                    updated_at=_parse_updated_at(raw.get("updated_at")),
-                    is_internet=False,
-                )
-            )
-            citation_mapping[citation_num] = document_id
-            # Surface the raw `id` so the model can reference this document in
-            # follow-up tool calls (e.g. fetching its summary / full content).
-            llm_sections.append(f"[{citation_num}] {title} (id: {doc_id})\n{content_str}")
-
-        if not search_docs:
-            return None
-
-        llm_facing_response = "\n\n".join(llm_sections)
-
-        # Emit search-style packets so the client renders the rich "Searched
-        # documents" view (query chips + document cards) — identical to Onyx's
-        # native search — instead of a raw custom-tool card. The citation chips
-        # + source panel still come from the SearchDocsResponse below; these
-        # packets are only the live tool-run UI.
-        self.emitter.emit(Packet(placement=placement, obj=SearchToolStart()))
-        if queries:
-            self.emitter.emit(
-                Packet(
-                    placement=placement,
-                    obj=SearchToolQueriesDelta(queries=queries),
-                )
-            )
-        self.emitter.emit(
-            Packet(
-                placement=placement,
-                obj=SearchToolDocumentsDelta(documents=search_docs),
-            )
-        )
-
-        return ToolResponse(
-            rich_response=SearchDocsResponse(
-                search_docs=search_docs,
-                citation_mapping=citation_mapping,
-                displayed_docs=search_docs,
+    def _error_result(self, message: JsonValue) -> ToolResult:
+        error_result = {"error": message}
+        return ToolResult(
+            details=CustomToolCallSummary(
+                tool_name=self._name,
+                integration_id=self._integration_id,
+                response_type=CUSTOM_TOOL_ERROR_RESPONSE_TYPE,
+                tool_result=error_result,
             ),
-            llm_facing_response=llm_facing_response,
+            content=json.dumps(error_result),
+            is_error=True,
         )
 
-    def run(
-        self,
-        placement: Placement,
-        override_kwargs: MCPToolOverrideKwargs | None = None,
-        **llm_kwargs: Any,
-    ) -> ToolResponse:
-        """Execute the MCP tool by calling the MCP server"""
+    def _sign_in_failed(
+        self, failure: ToolResult, invocation: ToolInvocation, context: ToolContext
+    ) -> ToolResult | PendingToolInput:
+        """A call that could not sign in waits for the user to connect again,
+        when the sign-in is the user's own."""
+        outcome = ask_to_connect_or(
+            failure,
+            context=context,
+            call_id=invocation.call_id,
+            integration_id=self._integration_id,
+            integration_name=self._integration_name,
+            user_can_connect=self._credentials.connection_user_id is not None
+            and card_can_connect(self._credentials.auth_method),
+        )
+        # A run that takes the answer without a park keeps this tool, so its
+        # next call reads the user's new sign-in.
+        self._awaits_reconnect = outcome is not failure
+        return outcome
+
+    def _run(
+        self, invocation: ToolInvocation, context: ToolContext
+    ) -> ToolResult | PendingToolInput:
+        """Check credentials, call the server, and report tool or authentication errors."""
+        _start = time.monotonic()
+        _server = self._integration_name
+        outcome = MCPToolCallStatus.ERROR
+        credentials: CallCredentials | None = None
         try:
-            # Build headers with proper precedence:
-            # 1. Start with additional headers from API request (filled in first, excluding denylisted)
-            # 2. Override with connection config headers (from DB) - these take precedence
-            # 3. Override Authorization header with OAuth token if present
-            headers: dict[str, str] = {}
-
-            # Priority 1: Additional headers from API request (filled in first)
-            # Filter out denylisted headers to prevent security issues (e.g., Host Header Injection)
-            if self._additional_headers:
-                filtered_headers = {
-                    k: v
-                    for k, v in self._additional_headers.items()
-                    if k.lower() not in DENYLISTED_MCP_HEADERS
-                }
-                if filtered_headers:
-                    headers.update(filtered_headers)
-                # Log if any denylisted headers were provided (for security monitoring)
-                denylisted_provided = [
-                    k
-                    for k in self._additional_headers.keys()
-                    if k.lower() in DENYLISTED_MCP_HEADERS
-                ]
-                if denylisted_provided:
-                    logger.warning(
-                        "MCP tool '%s' received denylisted headers that were filtered: %s",
-                        self._name,
-                        denylisted_provided,
-                    )
-
-            # Priority 2: Base headers from connection config (DB) - overrides request
-            if self.connection_config and self.connection_config.config:
-                config_dict = self.connection_config.config.get_value(apply_mask=False)
-                headers.update(config_dict.get("headers", {}))
-
-            # Priority 3: For pass-through OAuth, use the user's login OAuth token
-            if self._user_oauth_token:
-                headers["Authorization"] = f"Bearer {self._user_oauth_token}"
-
-            # Check if this is an authentication issue before making the call
-            is_passthrough_oauth = (
-                self.mcp_server.auth_type == MCPAuthenticationType.PT_OAUTH
-            )
-            requires_auth = (
-                self.mcp_server.auth_type != MCPAuthenticationType.NONE
-                and self.mcp_server.auth_type is not None
-            )
-            has_auth_config = (
-                (self.connection_config is not None and bool(headers))
-                or bool(self._additional_headers)
-            ) or (is_passthrough_oauth and self._user_oauth_token is not None)
-
-            if requires_auth and not has_auth_config:
-                # Authentication required but not configured
-                auth_error_msg = (
-                    f"The {self._name} tool from {self.mcp_server.name} requires authentication "
-                    f"but no credentials have been provided. Tell the user to use the MCP dropdown in the "
-                    f"chat bar to authenticate with the {self.mcp_server.name} server before "
-                    f"using this tool."
-                )
-                logger.warning(
-                    "Authentication required for MCP tool '%s' but no credentials found",
-                    self._name,
-                )
-
-                error_result = {"error": auth_error_msg}
-                llm_facing_response = json.dumps(error_result)
-
-                # Emit CustomToolDelta packet (open the deferred custom-tool step first)
-                self._emit_deferred_custom_start(placement)
-                self.emitter.emit(
-                    Packet(
-                        placement=placement,
-                        obj=CustomToolDelta(
-                            tool_name=self._name,
-                            response_type="json",
-                            data=error_result,
-                        ),
-                    )
-                )
-
-                return ToolResponse(
-                    rich_response=CustomToolCallSummary(
-                        tool_name=self._name,
-                        response_type="json",
-                        tool_result=error_result,
-                    ),
-                    llm_facing_response=llm_facing_response,
-                )
-
-            # For OAuth servers, construct OAuthClientProvider so the MCP SDK
-            # can refresh expired tokens automatically
-            auth: OAuthClientProvider | None = None
-            if (
-                self.mcp_server.auth_type == MCPAuthenticationType.OAUTH
-                and self.connection_config is not None
-                and self._user_id
+            request_headers = {
+                name: value
+                for name, value in self._additional_headers.items()
+                if name.lower() not in DENYLISTED_MCP_HEADERS
+            }
+            if denylisted := sorted(
+                set(self._additional_headers) - set(request_headers)
             ):
-                if self.mcp_server.transport == MCPTransport.SSE:
+                logger.warning(
+                    "MCP tool '%s' received denylisted headers that were filtered: %s",
+                    self._name,
+                    denylisted,
+                )
+            # The OAuth provider sends the stored token, which can be newer
+            # than the construction credential.
+            if (
+                self._oauth_server is not None
+                or self._awaits_reconnect
+                or credentials_near_expiry(self._credentials)
+            ):
+                resolved = resolve_fresh_call_credentials(
+                    self._credentials, self._acting_user_id
+                )
+                if isinstance(resolved, ConnectionProblem):
                     logger.warning(
-                        "MCP tool '%s': OAuth token refresh is not supported for SSE transport — auth provider will be ignored. Re-authentication may be required after token expiry.",
+                        "MCP tool '%s' cannot authenticate: %s",
                         self._name,
+                        resolved.code.value,
                     )
-                else:
-                    from onyx.server.features.mcp.api import make_oauth_provider
-                    from onyx.server.features.mcp.api import UNUSED_RETURN_PATH
-
-                    # user_id is the requesting user's UUID; safe here because
-                    # UNUSED_RETURN_PATH ensures redirect_handler raises immediately
-                    # and user_id is never consulted for Redis state lookups.
-                    auth = make_oauth_provider(
-                        self.mcp_server,
-                        self._user_id,
-                        UNUSED_RETURN_PATH,
-                        self.connection_config.id,
-                        None,
+                    outcome = MCPToolCallStatus.AUTH_ERROR
+                    failure = failed_tool_result(
+                        tool_name=self._name,
+                        integration_id=self._integration_id,
+                        message=f"The {self._name} tool from "
+                        f"{self._integration_name} cannot run: {resolved.reason}",
+                        is_auth_error=True,
                     )
+                    # A sign-in that is not set up needs an admin, not the user.
+                    if resolved.code is ConnectionState.NOT_SET_UP:
+                        return failure
+                    return self._sign_in_failed(failure, invocation, context)
+                self._credentials = resolved
+                self._awaits_reconnect = False
+            credentials = self._credentials
+            headers = merge_mcp_headers(request_headers, credentials.headers)
+            auth = (
+                mcp_oauth_provider(self._oauth_server, credentials)
+                if self._oauth_server is not None
+                else None
+            )
 
             tool_result = call_mcp_tool(
-                self.mcp_server.server_url,
+                self._server_url,
                 self._mcp_tool_name,
-                llm_kwargs,
+                invocation.arguments,
                 connection_headers=headers,
-                transport=self.mcp_server.transport or MCPTransport.STREAMABLE_HTTP,
+                transport=self._transport or MCPTransport.STREAMABLE_HTTP,
                 auth=auth,
+                cancellation=invocation.cancellation,
             )
+
+            if tool_result.isError:
+                # A server-reported tool failure does not reject its credentials.
+                message = _tool_result_value(process_mcp_result(tool_result))
+                logger.info("MCP tool '%s' reported an error", self._name)
+                return self._error_result(message)
 
             logger.info("MCP tool '%s' executed successfully", self._name)
 
-            # If this server opts in, try to surface the result as citable
-            # documents (chip citations + source panel). Falls back to the
-            # plain custom-tool JSON path when the result isn't document-shaped.
-            if self.mcp_server.emit_documents and override_kwargs is not None:
-                # Show the tool's string arguments (e.g. `question`) as query
-                # chips in the search UI.
-                query_terms = [
-                    v.strip()
-                    for v in llm_kwargs.values()
-                    if isinstance(v, str) and v.strip()
-                ]
-                citable_response = self._build_citable_documents_response(
-                    tool_result=tool_result,
-                    starting_citation_num=override_kwargs.starting_citation_num,
-                    placement=placement,
-                    queries=query_terms,
-                    existing_citation_mapping=override_kwargs.citation_mapping,
-                )
-                if citable_response is not None:
-                    return citable_response
+            if self.emit_documents:
+                # Structured content first, then the text content.
+                for candidate in (
+                    tool_result.structuredContent,
+                    process_mcp_result(tool_result),
+                ):
+                    citable = citable_documents_result(
+                        candidate,
+                        arguments=invocation.arguments,
+                        context=context,
+                        call_index=invocation.call_index,
+                    )
+                    if citable is not None:
+                        outcome = MCPToolCallStatus.SUCCESS
+                        return citable
 
-            # Format the tool result for response
-            tool_result_dict = {"tool_result": tool_result}
-            llm_facing_response = json.dumps(tool_result_dict)
-
-            # Emit CustomToolDelta packet (open the deferred custom-tool step first)
-            self._emit_deferred_custom_start(placement)
-            self.emitter.emit(
-                Packet(
-                    placement=placement,
-                    obj=CustomToolDelta(
-                        tool_name=self._name,
-                        response_type="json",
-                        data=tool_result_dict,
-                    ),
-                )
-            )
-
-            return ToolResponse(
-                rich_response=CustomToolCallSummary(
+            tool_result_dict = {
+                "tool_result": _tool_result_value(process_mcp_result(tool_result))
+            }
+            response = ToolResult(
+                details=CustomToolCallSummary(
                     tool_name=self._name,
+                    integration_id=self._integration_id,
                     response_type="json",
                     tool_result=tool_result_dict,
+                    structured_result=tool_result.structuredContent,
                 ),
-                llm_facing_response=llm_facing_response,
+                content=json.dumps(tool_result_dict),
             )
+            outcome = MCPToolCallStatus.SUCCESS
+            return response
 
+        except AgentCancelled:
+            outcome = MCPToolCallStatus.CANCELLED
+            raise
         except Exception as e:
+            status_code = http_status(e)
+            rejected_token_fingerprint = (
+                e.rejected_token_fingerprint
+                if isinstance(e, MCPReauthenticationRequired)
+                else None
+            )
+            # Only a sign-in that is now marked rejected can be fixed by the
+            # user's reconnect, so only that failure waits for one.
+            rejected = False
+            if credentials is not None and (
+                has_unauthorized_response(e) or rejected_token_fingerprint is not None
+            ):
+                try:
+                    rejected = mark_credential_rejected(
+                        credentials,
+                        rejected_token_fingerprint=rejected_token_fingerprint,
+                    )
+                except Exception:
+                    logger.exception("Could not record rejected MCP credentials")
             error_str = str(e).lower()
             logger.error("Failed to execute MCP tool '%s': %s", self._name, e)
 
-            # Check for authentication-related errors
-            auth_error_indicators = [
-                "401",
-                "unauthorized",
-                "authentication",
-                "auth",
-                "forbidden",
-                "access denied",
-                "invalid token",
-                "invalid api key",
-                "invalid credentials",
-                "please reconnect to the server",
-            ]
-
-            is_auth_error = any(
-                indicator in error_str for indicator in auth_error_indicators
+            # The text check is only for errors without a status: an HTTP
+            # error's text holds its URL, which can contain "authentication".
+            is_auth_error = (
+                has_auth_rejection_response(e)
+                or isinstance(e, MCPReauthenticationRequired)
+                or (
+                    status_code is None
+                    and not is_unreachable_error(e)
+                    and any(
+                        indicator in error_str for indicator in _AUTH_ERROR_INDICATORS
+                    )
+                )
             )
 
             if is_auth_error:
-                auth_error_msg = (
-                    f"Authentication failed for the {self._name} tool from {self.mcp_server.name}. "
-                    f"Please use the MCP dropdown in the chat bar to update your credentials "
-                    f"for the {self.mcp_server.name} server. Original error: {str(e)}"
-                )
-                error_result = {"error": auth_error_msg}
-            else:
-                error_result = {"error": f"Tool execution failed: {str(e)}"}
-
-            llm_facing_response = json.dumps(error_result)
-
-            # Emit CustomToolDelta packet (open the deferred custom-tool step first)
-            self._emit_deferred_custom_start(placement)
-            self.emitter.emit(
-                Packet(
-                    placement=placement,
-                    obj=CustomToolDelta(
-                        tool_name=self._name,
-                        response_type="json",
-                        data=error_result,
-                    ),
-                )
-            )
-
-            return ToolResponse(
-                rich_response=CustomToolCallSummary(
+                outcome = MCPToolCallStatus.AUTH_ERROR
+                failure = failed_tool_result(
                     tool_name=self._name,
-                    response_type="json",
-                    tool_result=error_result,
-                ),
-                llm_facing_response=llm_facing_response,
+                    integration_id=self._integration_id,
+                    message=f"Authentication failed for the {self._name} tool "
+                    f"from {self._integration_name}. Reconnect "
+                    f"{self._integration_name} in Customize > Integrations. "
+                    f"Original error: {e}",
+                    status_code=status_code,
+                    is_auth_error=True,
+                )
+                if not rejected:
+                    return failure
+                return self._sign_in_failed(failure, invocation, context)
+            if is_unreachable_error(e):
+                return failed_tool_result(
+                    tool_name=self._name,
+                    integration_id=self._integration_id,
+                    message=f"The {self._name} tool could not reach "
+                    f"{self._integration_name}: {e}",
+                    is_unreachable=True,
+                )
+            if status_code is not None:
+                return failed_tool_result(
+                    tool_name=self._name,
+                    integration_id=self._integration_id,
+                    message=f"The {self._name} tool from {self._integration_name} "
+                    f"failed with HTTP {status_code}: {e}",
+                    status_code=status_code,
+                )
+            return self._error_result(f"Tool execution failed: {e}")
+        finally:
+            record_mcp_client_tool_outcome(
+                server_name=_server,
+                tool_name=self._name,
+                start_time=_start,
+                status=outcome,
             )
+            if outcome == MCPToolCallStatus.AUTH_ERROR and (
+                observation := CURRENT_QUERY_OBSERVATION.get()
+            ):
+                observation.mcp_auth_failed()

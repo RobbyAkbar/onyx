@@ -1,560 +1,374 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type FormEvent,
-} from "react";
-import useSWR, { useSWRConfig } from "swr";
-import { useRouter } from "next/navigation";
-import type { Route } from "next";
-import {
-  Button,
-  Card,
-  CompactMarkdown,
-  Divider,
-  InputTypeIn,
-  MessageCard,
-  Switch,
-  Tag,
-  Tooltip,
-} from "@opal/components";
-import {
-  SvgArrowLeft,
-  SvgBlocks,
-  SvgShare,
-  SvgSimpleLoader,
-  SvgTrash,
-} from "@opal/icons";
-import {
-  Content,
-  InputHorizontal,
-  InputVertical,
-  SettingsLayouts,
-} from "@opal/layouts";
-import { Section } from "@/layouts/general-layouts";
-import InputTextArea from "@/refresh-components/inputs/InputTextArea";
-import { errorHandlingFetcher } from "@/lib/fetcher";
+import { useNavigation } from "@opal/navigation";
+import { useMemo, useState, type FormEvent } from "react";
+import { useTranslations } from "next-intl";
+import { useSWRConfig } from "swr";
+import { Button, Tooltip, useCreateModal } from "@opal/components";
+import { SvgAlertTriangle, SvgBlocks } from "@opal/icons";
+import { ConfirmationModalLayout, toast } from "@opal/layouts";
 import { SWR_KEYS } from "@/lib/swr-keys";
+import { refreshSkillListsChecked } from "@/lib/skills/cache";
 import {
-  deleteUserSkill,
-  patchUserSkill,
-  replaceUserSkillBundle,
+  createCustomSkillFromEditor,
+  inspectSkillBundle,
+  takenPluginName,
 } from "@/lib/skills/api";
-import type { CustomSkill, SkillEditableDetail } from "@/lib/skills/types";
-import type { PreparedSkillBundle } from "@/lib/skills/bundleUpload";
-import { toast } from "@/hooks/useToast";
-import InstructionsDisplayModeToggle, {
-  type InstructionsDisplayMode,
-} from "@/sections/skills/InstructionsDisplayModeToggle";
+import {
+  mergeSkillFilesUploads,
+  SkillMergeLimitError,
+  type PreparedSkillFilesUpload,
+} from "@/lib/skills/bundleUpload";
+import {
+  discardSkillCreationDraft,
+  getSkillCreationDraft,
+} from "@/lib/skills/creationDraft";
+import {
+  composeSkillMarkdown,
+  parseSkillMarkdown,
+} from "@/lib/customize/skillMarkdown";
+import useUnsavedChangesGuard from "@/hooks/useUnsavedChangesGuard";
+import { type InstructionsDisplayMode } from "@/sections/skills/InstructionsDisplayModeToggle";
 import ShareSkillModal from "@/sections/modals/skills/ShareSkillModal";
-import { ConfirmEntityModal } from "@/sections/modals/ConfirmEntityModal";
-import SkillBundlePicker from "@/sections/skills/SkillBundlePicker";
+import SkillSharingSummary from "@/sections/skills/SkillSharingSummary";
+import {
+  emptySkillSharingDraft,
+  serializeSkillSharing,
+  type SkillSharingDraft,
+} from "@/lib/skills/sharing";
+import UnsavedChangesModal from "@/sections/modals/UnsavedChangesModal";
+import { useUser } from "@/providers/UserProvider";
+import { usePermissionAuthority } from "@/lib/permissions/hooks";
+import { Permission } from "@/lib/types";
+import { useSkillLimitCopy } from "@/lib/skills/hooks";
+import { usePanel } from "@/lib/customize/hooks";
+import { skillPageHref, skillsHref } from "@/lib/customize/paths";
+import { CreatePage } from "@/sections/customize/CustomizePanel";
+import { useListCrumb } from "@/sections/customize/useListCrumb";
+import SkillBundleEditor, {
+  bundleFiles,
+  uploadPaths,
+} from "@/sections/customize/SkillBundleEditor";
+
+const EMPTY_SKILL_MD = composeSkillMarkdown({
+  name: "",
+  description: "",
+  instructions: "",
+});
 
 interface SkillEditorPageProps {
-  skillId: string;
+  draftId?: string;
 }
 
-function getSharingStatus(skill: SkillEditableDetail): {
-  title: string;
-  description: string;
-  color: "blue" | "gray" | "purple";
-} {
-  if (skill.public_permission !== null) {
-    return {
-      title: "Organization",
-      description:
-        skill.public_permission === "EDITOR"
-          ? "Everyone in your organization can use and edit this skill."
-          : "Everyone in your organization can use this skill.",
-      color: "blue",
-    };
-  }
-
-  const userCount = skill.user_shares.length;
-  const groupCount = skill.group_shares.length;
-  const shareCount = userCount + groupCount;
-  if (shareCount > 0) {
-    return {
-      title: `${shareCount} ${shareCount === 1 ? "share" : "shares"}`,
-      description: "Only selected users and groups can use this skill.",
-      color: "gray",
-    };
-  }
-
-  return {
-    title: "Personal",
-    description: "Only you can use this skill.",
-    color: "purple",
-  };
-}
-
-export default function SkillEditorPage({ skillId }: SkillEditorPageProps) {
-  const router = useRouter();
-  const { mutate } = useSWRConfig();
-  const {
-    data: skill,
-    error,
-    isLoading,
-    mutate: refreshSkill,
-  } = useSWR<SkillEditableDetail>(
-    SWR_KEYS.editableSkill(skillId),
-    errorHandlingFetcher
+/** Creates a skill on its own page under the Skills list, in the same
+ * files-and-SKILL.md editor as the Contents tab of a skill. */
+export default function SkillEditorPage({ draftId }: SkillEditorPageProps) {
+  const t = useTranslations("skills");
+  const contentsCopy = useTranslations("customize.skillPage.contents");
+  const skillsCrumb = useListCrumb("skills");
+  const { describeError } = useSkillLimitCopy();
+  const navigation = useNavigation();
+  const panel = usePanel();
+  const { user } = useUser();
+  const { isGlobalHolder: canManageOrgSkills } = usePermissionAuthority(
+    Permission.MANAGE_PLUGINS
   );
+  const creationDraft = useMemo(
+    () => (draftId ? getSkillCreationDraft(draftId) : undefined),
+    [draftId]
+  );
+  const { mutate, cache } = useSWRConfig();
 
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [instructionsMarkdown, setInstructionsMarkdown] = useState("");
-  const [instructionsDisplayMode, setInstructionsDisplayMode] =
-    useState<InstructionsDisplayMode>("raw");
-  const [hydratedSkillId, setHydratedSkillId] = useState<string | null>(null);
+  const [text, setText] = useState(() =>
+    creationDraft
+      ? composeSkillMarkdown({
+          name: creationDraft.contents.name,
+          description: creationDraft.contents.description,
+          instructions: creationDraft.contents.instructions_markdown,
+        })
+      : EMPTY_SKILL_MD
+  );
+  // The first upload goes with the new skill; the rest are added after it.
+  const [uploads, setUploads] = useState<PreparedSkillFilesUpload[]>(() =>
+    creationDraft
+      ? [
+          {
+            ...creationDraft.upload,
+            entries: creationDraft.contents.files,
+          },
+        ]
+      : []
+  );
+  const [removed, setRemoved] = useState<ReadonlySet<string>>(new Set());
+  const [mode, setMode] = useState<InstructionsDisplayMode>("raw");
+  const [creationSharing, setCreationSharing] =
+    useState<SkillSharingDraft | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const confirmUploadModal = useCreateModal();
   const [isSaving, setIsSaving] = useState(false);
-  const [isPreparingBundle, setIsPreparingBundle] = useState(false);
-  const [isReplacingFiles, setIsReplacingFiles] = useState(false);
-  const [replacementBundle, setReplacementBundle] =
-    useState<PreparedSkillBundle | null>(null);
-  const [isTogglingEnabled, setIsTogglingEnabled] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
+  const [isPreparingFiles, setIsPreparingFiles] = useState(false);
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+  const [bundleToConfirm, setBundleToConfirm] =
+    useState<PreparedSkillFilesUpload | null>(null);
+  // Names a create refused because they are already in use.
+  const [takenNames, setTakenNames] = useState<string[]>([]);
 
-  const syncEditableFields = useCallback((nextSkill: SkillEditableDetail) => {
-    setName(nextSkill.name);
-    setDescription(nextSkill.description);
-    setInstructionsMarkdown(nextSkill.instructions_markdown);
-  }, []);
+  const parsed = parseSkillMarkdown(text);
+  const name = parsed.ok ? parsed.name : "";
+  const sharingDraft: SkillSharingDraft = {
+    ...emptySkillSharingDraft(
+      name || t("editor.header.createTitle"),
+      user ? { id: user.id, email: user.email } : null
+    ),
+    ...creationSharing,
+    name: name || t("editor.header.createTitle"),
+  };
 
-  useEffect(() => {
-    if (!skill || hydratedSkillId === skill.id) return;
-    syncEditableFields(skill);
-    setHydratedSkillId(skill.id);
-  }, [hydratedSkillId, skill, syncEditableFields]);
+  const isDirty =
+    text !== EMPTY_SKILL_MD ||
+    uploads.length > 0 ||
+    removed.size > 0 ||
+    creationSharing !== null;
+  const unsavedChanges = useUnsavedChangesGuard({
+    isDirty,
+    onDiscard: draftId ? () => discardSkillCreationDraft(draftId) : undefined,
+  });
 
-  const isDirty = useMemo(() => {
-    if (!skill) return false;
-    return (
-      name !== skill.name ||
-      description !== skill.description ||
-      instructionsMarkdown !== skill.instructions_markdown
+  function toList() {
+    navigation.go(skillsHref(panel));
+  }
+
+  // An inspected SKILL.md bundle replaces the text, so lock it meanwhile.
+  const busy = isPreparingFiles || isUploadingFiles || isSaving;
+
+  const createTooltip = isSaving
+    ? t("editor.saveTooltip.savingSkill")
+    : !parsed.ok
+      ? contentsCopy(`errors.${parsed.error}`)
+      : !parsed.name
+        ? t("editor.saveTooltip.missingName")
+        : takenNames.includes(parsed.name)
+          ? t("takenName.taken", { name: parsed.name })
+          : !parsed.instructions
+            ? t("editor.saveTooltip.missingInstructions")
+            : undefined;
+  const canCreate = !busy && createTooltip === undefined;
+
+  const files = bundleFiles([], uploads, removed);
+
+  function handleCancel() {
+    if (busy) return;
+    unsavedChanges.requestLeave(toList);
+  }
+
+  async function applyBundle(upload: PreparedSkillFilesUpload) {
+    setIsUploadingFiles(true);
+    try {
+      const bundle = await inspectSkillBundle(upload.file);
+      setText(
+        composeSkillMarkdown({
+          name: bundle.name,
+          description: bundle.description,
+          instructions: bundle.instructions_markdown,
+        })
+      );
+      setUploads([{ ...upload, entries: bundle.files }]);
+      setRemoved(new Set());
+    } catch (err) {
+      console.error("Failed to inspect skill bundle", err);
+      toast.error(
+        err instanceof Error ? err.message : t("editor.toasts.inspectFailed")
+      );
+    } finally {
+      setIsUploadingFiles(false);
+    }
+  }
+
+  function handleAdd(upload: PreparedSkillFilesUpload) {
+    if (upload.containsSkillMd) {
+      if (isDirty) {
+        setBundleToConfirm(upload);
+        confirmUploadModal.toggle(true);
+      } else {
+        void applyBundle(upload);
+      }
+      return;
+    }
+    setUploads((current) => [...current, upload]);
+    const paths = new Set(uploadPaths(upload));
+    setRemoved(
+      (current) => new Set([...current].filter((path) => !paths.has(path)))
     );
-  }, [description, instructionsMarkdown, name, skill]);
-
-  const canManageSkill =
-    skill?.user_permission === "OWNER" || skill?.user_permission === "EDITOR";
-
-  // A bundle upload rewrites name/description/instructions from SKILL.md, so
-  // lock the detail fields while one is in flight: edits made mid-upload
-  // would be clobbered by the post-upload sync (or race it via Save).
-  const fieldsLocked = !canManageSkill || isPreparingBundle || isReplacingFiles;
-
-  const canSave =
-    !!skill &&
-    canManageSkill &&
-    !isPreparingBundle &&
-    !isReplacingFiles &&
-    isDirty &&
-    !!name.trim() &&
-    !!description.trim() &&
-    !!instructionsMarkdown.trim() &&
-    !isSaving;
-
-  function navigateBack() {
-    router.push("/craft/v1/skills" as Route);
   }
 
-  async function refreshSkillList() {
-    await mutate(SWR_KEYS.userSkills);
-  }
-
-  async function updateLocalSkill(updated: CustomSkill) {
-    if (!skill) return;
-    const nextSkill: SkillEditableDetail = { ...skill, ...updated };
-    await refreshSkill(nextSkill, { revalidate: false });
-    await refreshSkillList();
-  }
-
-  async function handleSave(event?: FormEvent<HTMLFormElement>) {
-    event?.preventDefault();
-    if (!skill || !canSave) return;
+  async function handleSave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!parsed.ok || !canCreate) return;
     setIsSaving(true);
     try {
-      const updated = await patchUserSkill(skill.id, {
-        name,
-        description,
-        instructions_markdown: instructionsMarkdown,
+      // One upload with every file that is left, so the skill is created,
+      // shared and published as one version. An upload whose files were all
+      // removed (a ZIP lists as one row) is left out whole. An upload with a
+      // SKILL.md always goes, so the server keeps its other frontmatter.
+      const live = uploads.filter(
+        (item) =>
+          item.containsSkillMd ||
+          uploadPaths(item).some((path) => !removed.has(path))
+      );
+      const [only] = live;
+      const upload =
+        live.length === 1 &&
+        only &&
+        !uploadPaths(only).some((path) => removed.has(path))
+          ? only.file
+          : await mergeSkillFilesUploads(live, removed);
+      const created = await createCustomSkillFromEditor(
+        {
+          name: parsed.name,
+          description: parsed.description,
+          instructions_markdown: parsed.instructions,
+          sharing: creationSharing
+            ? serializeSkillSharing(creationSharing, canManageOrgSkills)
+            : undefined,
+        },
+        upload
+      );
+      if (draftId) discardSkillCreationDraft(draftId);
+      // The skill page finds the new skill in the user's list; the other
+      // lists refresh in the background.
+      await mutate(SWR_KEYS.userSkills).catch(() => undefined);
+      void refreshSkillListsChecked(mutate, cache).then((ok) => {
+        if (!ok) toast.error(t("page.toasts.listRefreshFailed"));
       });
-      const refreshed = await refreshSkill();
-      if (refreshed) {
-        syncEditableFields(refreshed);
-      } else {
-        const nextSkill: SkillEditableDetail = {
-          ...skill,
-          ...updated,
-          instructions_markdown: instructionsMarkdown.trim(),
-        };
-        await refreshSkill(nextSkill, { revalidate: false });
-        syncEditableFields(nextSkill);
-      }
-      await refreshSkillList();
-      toast.success(`Saved "${updated.name}"`);
+      toast.success(t("editor.toasts.created", { name: created.name }));
+      navigation.go(skillPageHref(created.id, panel), { replace: true });
     } catch (err) {
+      const taken = takenPluginName(err);
+      if (taken !== null) {
+        setTakenNames((names) => [...names, taken]);
+        toast.error(t("takenName.taken", { name: taken }));
+        return;
+      }
       console.error("Failed to save skill", err);
-      toast.error(err instanceof Error ? err.message : "Failed to save skill");
+      toast.error(
+        err instanceof SkillMergeLimitError
+          ? t("editor.toasts.mergeLimit", { limit: err.limit, max: err.max })
+          : describeError(err, t("editor.toasts.saveFailed"))
+      );
     } finally {
       setIsSaving(false);
     }
   }
 
-  async function handleSharingSaved() {
-    await refreshSkill();
-    await refreshSkillList();
-  }
-
-  async function handleReplaceFiles(bundle: PreparedSkillBundle) {
-    if (!skill || !canManageSkill || isDirty) return;
-
-    setReplacementBundle(bundle);
-    setIsReplacingFiles(true);
-    try {
-      const updated = await replaceUserSkillBundle(skill.id, bundle.file);
-      await refreshSkillList();
-      const refreshed = await refreshSkill();
-      if (refreshed) {
-        syncEditableFields(refreshed);
-      }
-      toast.success(`Replaced files for "${updated.name}"`);
-    } catch (err) {
-      console.error("Failed to replace skill files", err);
-      toast.error(
-        err instanceof Error ? err.message : "Failed to replace skill files"
-      );
-    } finally {
-      setIsReplacingFiles(false);
-      setReplacementBundle(null);
-    }
-  }
-
-  async function handleToggleEnabled(enabled: boolean) {
-    if (!skill || !canManageSkill) return;
-
-    setIsTogglingEnabled(true);
-    try {
-      const updated = await patchUserSkill(skill.id, { enabled });
-      await updateLocalSkill(updated);
-      toast.success(`${enabled ? "Enabled" : "Disabled"} "${updated.name}"`);
-    } catch (err) {
-      console.error("Failed to toggle skill", err);
-      toast.error(
-        err instanceof Error ? err.message : "Failed to update skill"
-      );
-    } finally {
-      setIsTogglingEnabled(false);
-    }
-  }
-
-  async function handleDeleteConfirmed() {
-    if (!skill || !canManageSkill || isDeleting) return;
-
-    setIsDeleting(true);
-    try {
-      await deleteUserSkill(skill.id);
-      // The skill is gone — a transient list-refresh failure must not mask
-      // the successful delete or block navigation off the dead editor page.
-      void refreshSkillList();
-      toast.success(`Deleted "${skill.name}"`);
-      router.push("/craft/v1/skills" as Route);
-    } catch (err) {
-      console.error("Failed to delete skill", err);
-      toast.error(
-        err instanceof Error ? err.message : "Failed to delete skill"
-      );
-    } finally {
-      setIsDeleting(false);
-    }
-  }
-
-  const saveTooltip = isSaving
-    ? "Saving changes..."
-    : !skill
-      ? undefined
-      : !canManageSkill
-        ? "You don't have permission to edit this skill's details."
-        : !name.trim()
-          ? "Add a title before saving."
-          : !description.trim()
-            ? "Add a description before saving."
-            : !instructionsMarkdown.trim()
-              ? "Add instructions before saving."
-              : !isDirty
-                ? "No changes have been made."
-                : undefined;
-
-  const sharingStatus = skill ? getSharingStatus(skill) : null;
-  const replaceFilesDisabled =
-    !canManageSkill ||
-    isPreparingBundle ||
-    isReplacingFiles ||
-    isSaving ||
-    isDirty;
-  const replaceFilesTooltip = isDirty
-    ? "Save detail changes before replacing skill files."
-    : isReplacingFiles
-      ? "Replacing skill files..."
-      : !canManageSkill
-        ? "You don't have permission to replace this skill's files."
-        : undefined;
-
   return (
     <form
-      className="h-full w-full"
+      className="contents"
       data-testid="SkillEditorPage/container"
       onSubmit={handleSave}
     >
-      <SettingsLayouts.Root>
-        <SettingsLayouts.Header
-          icon={SvgBlocks}
-          title="Edit skill"
-          description={skill?.slug}
-          rightChildren={
-            <div className="flex items-center gap-2">
+      <CreatePage
+        trail={[skillsCrumb]}
+        icon={SvgBlocks}
+        parts={{
+          title: name || t("editor.header.createTitle"),
+          description: t("editor.header.createDescription"),
+          body: (
+            <>
+              <SkillBundleEditor
+                files={files}
+                editing
+                text={text}
+                onTextChange={setText}
+                preview={parsed.ok ? parsed.instructions : text}
+                mode={mode}
+                onModeChange={setMode}
+                busy={busy}
+                onAdd={handleAdd}
+                onRemove={(path) =>
+                  setRemoved((current) => new Set([...current, path]))
+                }
+                onPreparingChange={setIsPreparingFiles}
+                addedFileNote={t("editor.files.addedOnCreate")}
+              />
+              <SkillSharingSummary
+                title={t("editor.creationAccess.title")}
+                draft={sharingDraft}
+                count={1}
+                configureLabel={t("editor.management.sharing.edit.label")}
+                disabled={busy}
+                onConfigure={() => setShareOpen(true)}
+              />
+            </>
+          ),
+          footer: (
+            <>
               <Button
-                prominence="secondary"
                 type="button"
-                icon={SvgArrowLeft}
-                onClick={navigateBack}
+                prominence="secondary"
+                onClick={handleCancel}
               >
-                Cancel
+                {t("editor.header.cancel")}
               </Button>
-              <Tooltip tooltip={saveTooltip} side="bottom">
-                <Button disabled={!canSave} type="submit">
-                  {isSaving ? "Saving..." : "Save"}
+              <Tooltip tooltip={createTooltip} side="top">
+                <Button disabled={!canCreate} type="submit">
+                  {isSaving
+                    ? t("editor.header.save.pendingLabel")
+                    : t("editor.header.save.label")}
                 </Button>
               </Tooltip>
-            </div>
-          }
-          backButton
-          divider
-        />
-
-        <SettingsLayouts.Body>
-          {isLoading && (
-            <div className="flex min-h-40 items-center justify-center">
-              <SvgSimpleLoader />
-            </div>
-          )}
-
-          {error && !isLoading && (
-            <MessageCard
-              variant="error"
-              title="Skill unavailable"
-              description="This skill may not exist, may be built-in, or may not be editable by your account."
-            />
-          )}
-
-          {skill && !isLoading && !error && (
-            <>
-              <Section alignItems="stretch">
-                <InputVertical withLabel="name" title="Name">
-                  <InputTypeIn
-                    id="name"
-                    name="name"
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                    placeholder="Name your skill"
-                    variant={fieldsLocked ? "disabled" : "primary"}
-                  />
-                </InputVertical>
-
-                <InputVertical
-                  withLabel="description"
-                  title="Description"
-                  description="Describe when this skill should be used."
-                >
-                  <InputTextArea
-                    id="description"
-                    name="description"
-                    rows={4}
-                    value={description}
-                    onChange={(event) => setDescription(event.target.value)}
-                    placeholder="What does this skill help with?"
-                    autoResize
-                    maxRows={8}
-                    variant={fieldsLocked ? "disabled" : "primary"}
-                  />
-                </InputVertical>
-              </Section>
-
-              <Divider paddingParallel="fit" paddingPerpendicular="fit" />
-
-              <Section alignItems="stretch">
-                <div className="flex w-full items-start justify-between gap-2">
-                  <Content
-                    title="Instructions"
-                    description="Write the behavior and workflow this skill adds to Craft."
-                    sizePreset="main-content"
-                    variant="section"
-                  />
-                  <InstructionsDisplayModeToggle
-                    value={instructionsDisplayMode}
-                    onChange={setInstructionsDisplayMode}
-                  />
-                </div>
-
-                <Card border="solid" rounding="lg" padding="sm">
-                  {instructionsDisplayMode === "raw" ? (
-                    <InputTextArea
-                      id="instructions_markdown"
-                      name="instructions_markdown"
-                      rows={22}
-                      value={instructionsMarkdown}
-                      onChange={(event) =>
-                        setInstructionsMarkdown(event.target.value)
-                      }
-                      className="border-0"
-                      placeholder="Write the skill instructions."
-                      variant={fieldsLocked ? "disabled" : "internal"}
-                    />
-                  ) : (
-                    <div className="min-h-[34rem] max-h-[70dvh] overflow-y-auto overflow-x-hidden rounded-08 bg-background-neutral-00 p-2">
-                      <CompactMarkdown>
-                        {instructionsMarkdown || "No instructions yet."}
-                      </CompactMarkdown>
-                    </div>
-                  )}
-                </Card>
-              </Section>
-
-              <Divider paddingParallel="fit" paddingPerpendicular="fit" />
-
-              <Section gap={0.5} alignItems="stretch" height="auto">
-                <Content
-                  title="Management"
-                  description="Control who can use this skill and whether Craft can currently select it."
-                  sizePreset="main-content"
-                  variant="section"
-                />
-                <Card border="solid" rounding="lg">
-                  <Section>
-                    {sharingStatus && (
-                      <InputHorizontal
-                        title="Sharing"
-                        description={sharingStatus.description}
-                        center
-                      >
-                        <div className="flex items-center gap-2">
-                          <Tag
-                            title={sharingStatus.title}
-                            color={sharingStatus.color}
-                          />
-                          {canManageSkill && (
-                            <Button
-                              type="button"
-                              prominence="secondary"
-                              icon={SvgShare}
-                              onClick={() => setShareOpen(true)}
-                            >
-                              Edit sharing
-                            </Button>
-                          )}
-                        </div>
-                      </InputHorizontal>
-                    )}
-
-                    {canManageSkill && (
-                      <InputHorizontal
-                        title="Skill files"
-                        description="Replace this skill from a ZIP or folder. The slug stays the same; name, description, and instructions are read from the new SKILL.md."
-                        center
-                      >
-                        <Tooltip tooltip={replaceFilesTooltip} side="bottom">
-                          <div>
-                            <SkillBundlePicker
-                              value={replacementBundle}
-                              compact
-                              disabled={replaceFilesDisabled}
-                              busyLabel={
-                                isReplacingFiles ? "Replacing..." : undefined
-                              }
-                              onChange={handleReplaceFiles}
-                              onError={(message) => toast.error(message)}
-                              onPreparingChange={setIsPreparingBundle}
-                            />
-                          </div>
-                        </Tooltip>
-                      </InputHorizontal>
-                    )}
-
-                    {canManageSkill && (
-                      <InputHorizontal
-                        title={skill.enabled ? "Enabled" : "Disabled"}
-                        description={
-                          skill.enabled
-                            ? "Craft can use this skill when it is relevant."
-                            : "Craft will not use this skill until it is re-enabled."
-                        }
-                        center
-                      >
-                        <Switch
-                          checked={skill.enabled}
-                          disabled={isTogglingEnabled}
-                          onCheckedChange={handleToggleEnabled}
-                        />
-                      </InputHorizontal>
-                    )}
-                  </Section>
-                </Card>
-              </Section>
-
-              {canManageSkill && (
-                <>
-                  <Divider paddingParallel="fit" paddingPerpendicular="fit" />
-
-                  <Card border="solid" rounding="lg">
-                    <Section>
-                      <InputHorizontal
-                        title="Delete this skill"
-                        description="Anyone using this skill will lose access. Deletion cannot be undone."
-                        center
-                      >
-                        <Button
-                          type="button"
-                          variant="danger"
-                          prominence="secondary"
-                          icon={SvgTrash}
-                          disabled={isDeleting}
-                          onClick={() => setDeleteOpen(true)}
-                        >
-                          Delete skill
-                        </Button>
-                      </InputHorizontal>
-                    </Section>
-                  </Card>
-                </>
-              )}
             </>
-          )}
-        </SettingsLayouts.Body>
-      </SettingsLayouts.Root>
-
-      <ShareSkillModal
-        skill={shareOpen ? (skill ?? null) : null}
-        open={shareOpen}
-        onClose={() => setShareOpen(false)}
-        onSaved={handleSharingSaved}
+          ),
+        }}
+        canLeave={() => {
+          if (busy) return false;
+          if (!isDirty) return true;
+          unsavedChanges.requestLeave(toList);
+          return false;
+        }}
       />
 
-      {skill && deleteOpen && (
-        <ConfirmEntityModal
-          danger
-          entityType="skill"
-          entityName={skill.name}
-          actionButtonText={isDeleting ? "Deleting..." : "Delete"}
-          onClose={() => setDeleteOpen(false)}
-          onSubmit={handleDeleteConfirmed}
-        />
-      )}
+      <ShareSkillModal
+        mode="create"
+        draft={sharingDraft}
+        onSaveDraft={(draft) => {
+          // A taken name is taken in one marketplace; new sharing can
+          // change the marketplace, so the server checks the name again.
+          setCreationSharing(draft);
+          setTakenNames([]);
+        }}
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+      />
+
+      <confirmUploadModal.Provider>
+        {bundleToConfirm && (
+          <ConfirmationModalLayout
+            icon={SvgAlertTriangle}
+            title={t("editor.confirmUpload.importTitle")}
+            onClose={() => confirmUploadModal.toggle(false)}
+            submit={
+              <Button
+                type="button"
+                onClick={() => {
+                  const upload = bundleToConfirm;
+                  confirmUploadModal.toggle(false);
+                  void applyBundle(upload);
+                }}
+              >
+                {t("editor.confirmUpload.importSubmit.label")}
+              </Button>
+            }
+          >
+            {t("editor.confirmUpload.importBody")}
+          </ConfirmationModalLayout>
+        )}
+      </confirmUploadModal.Provider>
+
+      <UnsavedChangesModal
+        open={unsavedChanges.confirmationOpen}
+        onCancel={unsavedChanges.cancelLeave}
+        onDiscard={unsavedChanges.discardAndLeave}
+      />
     </form>
   );
 }

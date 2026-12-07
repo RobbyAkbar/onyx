@@ -1,9 +1,17 @@
 import React, { ReactElement } from "react";
-import { render, RenderOptions } from "@testing-library/react";
+import { act, render, RenderOptions } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SWRConfig } from "swr";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
+import { NextIntlClientProvider } from "next-intl";
+import englishMessages from "@/i18n/messages/en.json";
+import { DEFAULT_SETTINGS } from "@/lib/settings/hooks";
+import { SWR_KEYS } from "@/lib/swr-keys";
 export { makeProvider } from "./llmProviderTestUtils";
+export {
+  makeConnectorRow,
+  makeConnectorsPage,
+} from "./indexingConnectorTestUtils";
 
 /**
  * Custom render function that wraps components with common providers
@@ -29,11 +37,26 @@ function AllTheProviders({ children, swrConfig = {} }: AllProvidersProps) {
         provider: () => new Map(),
         // Disable error retries in tests for faster failures
         shouldRetryOnError: false,
+        // Serve app settings without a request. `useSettings` does not
+        // revalidate cached data, so it never fetches them.
+        fallback: {
+          [SWR_KEYS.settings]: {
+            ...DEFAULT_SETTINGS,
+            ee_features_enabled: false,
+          },
+        },
         // Merge any custom SWR config passed from tests
         ...swrConfig,
       }}
     >
-      <TooltipPrimitive.Provider>{children}</TooltipPrimitive.Provider>
+      {/* Tests always render the English catalog, matching the app default. */}
+      <NextIntlClientProvider
+        timeZone="UTC"
+        locale="en"
+        messages={englishMessages}
+      >
+        <TooltipPrimitive.Provider>{children}</TooltipPrimitive.Provider>
+      </NextIntlClientProvider>
     </SWRConfig>
   );
 }
@@ -81,6 +104,27 @@ export { userEvent };
 
 // Override render with our custom render
 export { customRender as render };
+
+/** Loads the code highlighter for `language` inside act, so the update that
+ *  colors a rendered block lands before the test ends. */
+export async function waitForHighlightedCode(language: string): Promise<void> {
+  const { loadCodeHighlighter } =
+    await import("@/lib/codeHighlight/highlighter");
+  await act(async () => {
+    await loadCodeHighlighter(language);
+  });
+  await act(async () => {});
+}
+
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
 
 /**
  * Override jsdom's document visibility (always "visible" by default) so tests
@@ -134,4 +178,22 @@ export function setupUser(options = {}) {
       return value;
     },
   });
+}
+
+/** The English message at `path`. A missing key fails the test. */
+export function copy(path: string): string {
+  const raw = path
+    .split(".")
+    .reduce<unknown>(
+      (node, key) =>
+        node !== null && typeof node === "object"
+          ? (node as Record<string, unknown>)[key]
+          : undefined,
+      englishMessages
+    );
+  expect({ key: path, type: typeof raw }).toEqual({
+    key: path,
+    type: "string",
+  });
+  return raw as string;
 }

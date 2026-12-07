@@ -12,24 +12,24 @@ can be used to specify a state from which to start loading documents.
 """
 
 import re
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
 import requests
-from bs4 import BeautifulSoup
-from bs4 import Tag
+from bs4 import BeautifulSoup, Tag
 
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.cross_connector_utils.miscellaneous_utils import datetime_to_utc
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import GenerateDocumentsOutput, LoadConnector
+from onyx.connectors.models import (
+    BasicExpertInfo,
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -47,16 +47,13 @@ def get_title(soup: BeautifulSoup) -> str:
 
 def get_pages(soup: BeautifulSoup, url: str) -> list[str]:
     page_tags = soup.select("li.pageNav-page")
-    page_numbers = []
-    for button in page_tags:
-        if re.match(r"^\d+$", button.text):
-            page_numbers.append(button.text)
+    page_numbers = [
+        button.text for button in page_tags if re.match(r"^\d+$", button.text)
+    ]
 
     max_pages = int(max(page_numbers, key=int)) if page_numbers else 1
 
-    all_pages = []
-    for x in range(1, int(max_pages) + 1):
-        all_pages.append(f"{url}page-{x}")
+    all_pages = [f"{url}page-{x}" for x in range(1, int(max_pages) + 1)]
     return all_pages
 
 
@@ -133,6 +130,7 @@ class XenforoConnector(LoadConnector):
         self.initial_run = not XenforoConnector.has_been_run_before
         self.start = datetime.now(tz=timezone.utc) - timedelta(days=1)
         self.cookies: dict[str, str] = {}
+        self.session: requests.Session | None = None
         # mimic user browser to avoid being blocked by the website (see: https://www.useragents.me/)
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -143,6 +141,7 @@ class XenforoConnector(LoadConnector):
     def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
         if credentials:
             logger.warning("Unexpected credentials provided for Xenforo Connector")
+        self.session = connector_http_session()
         return None
 
     def load_from_state(self) -> GenerateDocumentsOutput:
@@ -227,8 +226,10 @@ class XenforoConnector(LoadConnector):
         return threads
 
     def requestsite(self, url: str) -> BeautifulSoup:
+        if self.session is None:
+            raise ConnectorMissingCredentialError("Xenforo")
         try:
-            response = requests.get(
+            response = self.session.get(
                 url, cookies=self.cookies, headers=self.headers, timeout=10
             )
             if response.status_code != 200:
@@ -239,9 +240,7 @@ class XenforoConnector(LoadConnector):
                     response.reason,
                 )
             return BeautifulSoup(response.text, "html.parser")
-        except TimeoutError:
-            logger.error("Timed out Error.")
-        except Exception as e:
+        except requests.RequestException as e:
             logger.error("Error on %s", url)
             logger.exception(e)
         return BeautifulSoup("", "html.parser")
@@ -252,5 +251,6 @@ if __name__ == "__main__":
         # base_url="https://cassiopaea.org/forum/threads/how-to-change-your-emotional-state.41381/"
         base_url="https://xenforo.com/community/threads/whats-new-with-enhanced-search-resource-manager-and-media-gallery-in-xenforo-2-3.220935/"
     )
+    connector.load_credentials({})
     document_batches = connector.load_from_state()
     print(next(document_batches))

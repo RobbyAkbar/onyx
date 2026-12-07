@@ -19,6 +19,13 @@ KEYWORD_QUERY_HYBRID_ALPHA = 0.2
 # Reciprocal Rank Fusion
 RRF_K_VALUE = 50
 
+# RRF ranks without reading content, so relevant documents often land just
+# below the selection cut; a wider budget lets the selection LLM rescue them.
+SELECTION_TOKEN_BUDGET_MULTIPLIER = 2
+
+# Sections selection passes on to context expansion and the answer.
+MAX_SELECTED_SECTIONS = 10
+
 # Context Expansion
 FULL_DOC_NUM_CHUNKS_AROUND = 5
 
@@ -27,3 +34,16 @@ FULL_DOC_NUM_CHUNKS_AROUND = 5
 # This avoids documents with good titles or generally strong matches to flood out the rest of the search results.
 # If there are multiple indepedent sections from the doc, this won't truncate it, only if they're connected.
 MAX_CHUNKS_FOR_RELEVANCE = 3
+
+# Search queries one call runs; later queries are ignored.
+MAX_QUERIES_PER_CALL = 3
+
+# Query size admission. OpenSearch rejects a query whose analyzed keyword text
+# exceeds its clause limit (1,024), so a long lane, usually the user's full
+# message, runs only when its terms stay under these limits.
+# ASCII text up to this many characters runs without analysis.
+UNANALYZED_QUERY_MAX_CHARS = 512
+# Longer text is skipped without analysis.
+ANALYZED_QUERY_MAX_CHARS = 8_192
+QUERY_MAX_TERMS = 1_000
+QUERY_MAX_DISTINCT_TERMS = 500

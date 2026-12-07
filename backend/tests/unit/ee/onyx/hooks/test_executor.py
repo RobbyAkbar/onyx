@@ -2,20 +2,17 @@
 
 import json
 from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 from pydantic import BaseModel
 
 from ee.onyx.hooks.executor import _execute_hook_impl as execute_hook
-from onyx.db.enums import HookFailStrategy
-from onyx.db.enums import HookPoint
+from onyx.db.enums import HookFailStrategy, HookPoint
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.hooks.executor import HookSkipped
-from onyx.hooks.executor import HookSoftFailed
+from onyx.hooks.executor import HookSkipped, HookSoftFailed
 from onyx.hooks.points.query_processing import QueryProcessingResponse
 
 # ---------------------------------------------------------------------------
@@ -176,7 +173,7 @@ def test_success_returns_validated_model_and_sets_reachable(
         patch(
             "ee.onyx.hooks.executor.create_hook_execution_log__no_commit"
         ) as mock_log,
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(mock_client_cls, response=_make_response())
         result = execute_hook(
@@ -207,7 +204,7 @@ def test_success_skips_reachable_write_when_already_true(db_session: MagicMock) 
         patch("ee.onyx.hooks.executor.get_session_with_current_tenant"),
         patch("ee.onyx.hooks.executor.update_hook__no_commit") as mock_update,
         patch("ee.onyx.hooks.executor.create_hook_execution_log__no_commit"),
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(mock_client_cls, response=_make_response())
         result = execute_hook(
@@ -238,7 +235,7 @@ def test_non_dict_json_response_is_a_failure(db_session: MagicMock) -> None:
         patch(
             "ee.onyx.hooks.executor.create_hook_execution_log__no_commit"
         ) as mock_log,
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(
             mock_client_cls,
@@ -274,7 +271,7 @@ def test_json_decode_failure_is_a_failure(db_session: MagicMock) -> None:
         patch(
             "ee.onyx.hooks.executor.create_hook_execution_log__no_commit"
         ) as mock_log,
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(
             mock_client_cls,
@@ -400,7 +397,7 @@ def test_http_failure_paths(
         patch("ee.onyx.hooks.executor.get_session_with_current_tenant"),
         patch("ee.onyx.hooks.executor.update_hook__no_commit") as mock_update,
         patch("ee.onyx.hooks.executor.create_hook_execution_log__no_commit"),
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(mock_client_cls, side_effect=exception)
 
@@ -459,7 +456,7 @@ def test_authorization_header(
         patch("ee.onyx.hooks.executor.get_session_with_current_tenant"),
         patch("ee.onyx.hooks.executor.update_hook__no_commit"),
         patch("ee.onyx.hooks.executor.create_hook_execution_log__no_commit"),
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         mock_client = _setup_client(mock_client_cls, response=_make_response())
         execute_hook(
@@ -506,7 +503,7 @@ def test_persist_session_failure_is_swallowed(
             "ee.onyx.hooks.executor.get_session_with_current_tenant",
             side_effect=RuntimeError("DB unavailable"),
         ),
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(
             mock_client_cls,
@@ -574,7 +571,7 @@ def test_response_validation_failure_respects_fail_strategy(
         patch(
             "ee.onyx.hooks.executor.create_hook_execution_log__no_commit"
         ) as mock_log,
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         # Response payload is missing required_field → ValidationError
         _setup_client(mock_client_cls, response=_make_response(json_return={}))
@@ -681,7 +678,7 @@ def test_is_reachable_failure_does_not_prevent_log(db_session: MagicMock) -> Non
         patch(
             "ee.onyx.hooks.executor.create_hook_execution_log__no_commit"
         ) as mock_log,
-        patch("httpx.Client") as mock_client_cls,
+        patch("onyx.utils.external_endpoint.SSRFGuardClient") as mock_client_cls,
     ):
         _setup_client(mock_client_cls, side_effect=httpx.ConnectError("refused"))
         result = execute_hook(

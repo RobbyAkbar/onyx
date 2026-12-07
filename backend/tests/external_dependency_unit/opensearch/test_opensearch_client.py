@@ -7,54 +7,65 @@ using real schemas, pipelines, and search queries from the codebase.
 import re
 import uuid
 from collections.abc import Generator
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from opensearchpy import ConflictError
-from opensearchpy import NotFoundError
+from opensearchpy import ConflictError, NotFoundError
 from opensearchpy.helpers import BulkIndexError
 
 import onyx.document_index.opensearch.client as client_module
 from onyx.access.models import DocumentAccess
 from onyx.access.utils import prefix_user_email
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import TimeRange
-from onyx.document_index.interfaces_new import TenantState
-from onyx.document_index.opensearch.client import OpenSearchDocumentMissingError
-from onyx.document_index.opensearch.client import OpenSearchIndexClient
-from onyx.document_index.opensearch.client import OpenSearchIndexError
-from onyx.document_index.opensearch.client import OpenSearchServerSideTimeout
-from onyx.document_index.opensearch.client import OpenSearchUpdateError
-from onyx.document_index.opensearch.client import wait_for_opensearch_with_timeout
-from onyx.document_index.opensearch.constants import DEFAULT_MAX_CHUNK_SIZE
-from onyx.document_index.opensearch.constants import HybridSearchNormalizationPipeline
-from onyx.document_index.opensearch.constants import HybridSearchSubqueryConfiguration
-from onyx.document_index.opensearch.constants import OpenSearchSearchType
+from onyx.context.search.models import IndexFilters, TimeRange
+from onyx.db.enums import VectorQuantization
+from onyx.document_index.interfaces import TenantState
+from onyx.document_index.opensearch.client import (
+    OpenSearchDocumentMissingError,
+    OpenSearchIndexClient,
+    OpenSearchIndexError,
+    OpenSearchServerSideTimeout,
+    OpenSearchUpdateError,
+    wait_for_opensearch_with_timeout,
+)
+from onyx.document_index.opensearch.constants import (
+    DEFAULT_MAX_CHUNK_SIZE,
+    HybridSearchNormalizationPipeline,
+    OpenSearchSearchType,
+)
+from onyx.document_index.opensearch.index_reclaim import (
+    ReclaimOutcome,
+    reclaim_index_data,
+)
 from onyx.document_index.opensearch.opensearch_document_index import (
     generate_opensearch_filtered_access_control_list,
 )
-from onyx.document_index.opensearch.schema import ACCESS_CONTROL_LIST_FIELD_NAME
-from onyx.document_index.opensearch.schema import CONTENT_FIELD_NAME
-from onyx.document_index.opensearch.schema import DocumentChunk
-from onyx.document_index.opensearch.schema import DocumentChunkWithoutVectors
-from onyx.document_index.opensearch.schema import DocumentSchema
-from onyx.document_index.opensearch.schema import get_opensearch_doc_chunk_id
-from onyx.document_index.opensearch.search import DocumentQuery
+from onyx.document_index.opensearch.schema import (
+    ACCESS_CONTROL_LIST_FIELD_NAME,
+    CONTENT_FIELD_NAME,
+    TENANT_ID_FIELD_NAME,
+    DocumentChunk,
+    DocumentChunkWithoutVectors,
+    DocumentSchema,
+    get_opensearch_doc_chunk_id,
+)
 from onyx.document_index.opensearch.search import (
+    DocumentQuery,
     get_min_max_normalization_pipeline_name_and_config,
-)
-from onyx.document_index.opensearch.search import (
     get_normalization_pipeline_name_and_config,
-)
-from onyx.document_index.opensearch.search import (
     get_zscore_normalization_pipeline_name_and_config,
 )
 from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
+
+_PUBLIC_DOCUMENT_ACCESS = DocumentAccess.build(
+    user_emails=[],
+    user_groups=[],
+    external_user_emails=[],
+    external_user_group_ids=[],
+    is_public=True,
+)
 
 
 def _patch_global_tenant_state(monkeypatch: pytest.MonkeyPatch, state: bool) -> None:
@@ -67,29 +78,6 @@ def _patch_global_tenant_state(monkeypatch: pytest.MonkeyPatch, state: bool) -> 
     """
     monkeypatch.setattr("shared_configs.configs.MULTI_TENANT", state)
     monkeypatch.setattr("onyx.document_index.opensearch.schema.MULTI_TENANT", state)
-
-
-def _patch_hybrid_search_subquery_configuration(
-    monkeypatch: pytest.MonkeyPatch, configuration: HybridSearchSubqueryConfiguration
-) -> None:
-    """
-    Patches HYBRID_SEARCH_SUBQUERY_CONFIGURATION wherever necessary for this
-    test file.
-
-    Args:
-        monkeypatch: The test instance's monkeypatch instance, used for
-            patching.
-        configuration: The intended state of
-            HYBRID_SEARCH_SUBQUERY_CONFIGURATION.
-    """
-    monkeypatch.setattr(
-        "onyx.document_index.opensearch.constants.HYBRID_SEARCH_SUBQUERY_CONFIGURATION",
-        configuration,
-    )
-    monkeypatch.setattr(
-        "onyx.document_index.opensearch.search.HYBRID_SEARCH_SUBQUERY_CONFIGURATION",
-        configuration,
-    )
 
 
 def _patch_hybrid_search_normalization_pipeline(
@@ -133,15 +121,8 @@ def _create_test_document_chunk(
     chunk_index: int = 0,
     content_vector: list[float] | None = None,
     title: str | None = None,
-    title_vector: list[float] | None = None,
     hidden: bool = False,
-    document_access: DocumentAccess = DocumentAccess.build(
-        user_emails=[],
-        user_groups=[],
-        external_user_emails=[],
-        external_user_group_ids=[],
-        is_public=True,
-    ),
+    document_access: DocumentAccess = _PUBLIC_DOCUMENT_ACCESS,
     source_type: DocumentSource = DocumentSource.FILE,
     last_updated: datetime | None = None,
     created_at: datetime | None = None,
@@ -152,15 +133,10 @@ def _create_test_document_chunk(
         # Generate dummy vector - 128 dimensions for fast testing.
         content_vector = [0.1] * 128
 
-    # If title is provided but no vector, generate one.
-    if title is not None and title_vector is None:
-        title_vector = [0.2] * 128
-
     return DocumentChunk(
         document_id=document_id,
         chunk_index=chunk_index,
         title=title,
-        title_vector=title_vector,
         content=content,
         content_vector=content_vector,
         source_type=source_type.value,
@@ -705,8 +681,13 @@ class TestOpenSearchClient:
         # Under test and postcondition.
         # Bulk index the same docs again without update_if_exists - should
         # raise.
-        with pytest.raises(BulkIndexError, match="already exists"):
+        with pytest.raises(BulkIndexError) as exc_info:
             test_client.bulk_index_documents(documents=docs, tenant_state=tenant_state)
+        # The message carries counts by error type; the raw items stay on .errors.
+        assert "5x op=create status=409 type=version_conflict_engine_exception" in str(
+            exc_info.value
+        )
+        assert len(exc_info.value.errors) == 5
 
         # Sanity check: passing update_if_exists=True does not raise.
         test_client.bulk_index_documents(
@@ -1254,7 +1235,7 @@ class TestOpenSearchClient:
 
         # Postcondition.
         # Retrieve each document and verify updates were applied.
-        for doc, doc_chunk_id in zip(docs, doc_chunk_ids):
+        for doc, doc_chunk_id in zip(docs, doc_chunk_ids, strict=True):
             updated_doc = test_client.get_document(document_chunk_id=doc_chunk_id)
             assert updated_doc.hidden is True
             assert updated_doc.global_boost == 7
@@ -1499,13 +1480,13 @@ class TestOpenSearchClient:
                 properties_to_update={"hidden": True},
             )
 
-    def test_hybrid_search_configurations_and_pipelines(
+    def test_hybrid_search_pipelines(
         self,
         test_client: OpenSearchIndexClient,
         search_pipeline: None,  # noqa: ARG002
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Tests all hybrid search configurations and pipelines."""
+        """Tests hybrid search under every normalization pipeline."""
         # Precondition.
         _patch_global_tenant_state(monkeypatch, False)
         _patch_opensearch_match_highlights_disabled(monkeypatch, False)
@@ -1545,62 +1526,58 @@ class TestOpenSearchClient:
         # Refresh index to make documents searchable.
         test_client.refresh_index()
 
-        for configuration in HybridSearchSubqueryConfiguration:
-            _patch_hybrid_search_subquery_configuration(monkeypatch, configuration)
-            for pipeline in HybridSearchNormalizationPipeline:
-                _patch_hybrid_search_normalization_pipeline(monkeypatch, pipeline)
-                pipeline_name, pipeline_config = (
-                    get_normalization_pipeline_name_and_config()
-                )
-                test_client.create_search_pipeline(
-                    pipeline_id=pipeline_name,
-                    pipeline_body=pipeline_config,
-                )
+        for pipeline in HybridSearchNormalizationPipeline:
+            _patch_hybrid_search_normalization_pipeline(monkeypatch, pipeline)
+            pipeline_name, pipeline_config = (
+                get_normalization_pipeline_name_and_config()
+            )
+            test_client.create_search_pipeline(
+                pipeline_id=pipeline_name,
+                pipeline_body=pipeline_config,
+            )
 
-                # Search query.
-                query_text = "Python programming"
-                query_vector = _generate_test_vector(0.12)
-                search_body = DocumentQuery.get_hybrid_search_query(
-                    query_text=query_text,
-                    query_vector=query_vector,
-                    num_hits=5,
-                    tenant_state=tenant_state,
-                    # We're not worried about filtering here. tenant_id in this object
-                    # is not relevant.
-                    index_filters=IndexFilters(
-                        access_control_list=None, tenant_id=None
-                    ),
-                    include_hidden=False,
-                )
+            # Search query.
+            query_text = "Python programming"
+            query_vector = _generate_test_vector(0.12)
+            search_body = DocumentQuery.get_hybrid_search_query(
+                query_text=query_text,
+                query_vector=query_vector,
+                num_hits=5,
+                tenant_state=tenant_state,
+                # We're not worried about filtering here. tenant_id in this object
+                # is not relevant.
+                index_filters=IndexFilters(access_control_list=None, tenant_id=None),
+                include_hidden=False,
+            )
 
-                # Under test.
-                results = test_client.search(
-                    body=search_body, search_pipeline_id=pipeline_name
-                )
+            # Under test.
+            results = test_client.search(
+                body=search_body, search_pipeline_id=pipeline_name
+            )
 
-                # Postcondition.
-                assert len(results) == len(docs)
-                # Assert that all the chunks above are present.
-                assert all(
-                    chunk.document_chunk.document_id in docs.keys() for chunk in results
+            # Postcondition.
+            assert len(results) == len(docs)
+            # Assert that all the chunks above are present.
+            assert all(
+                chunk.document_chunk.document_id in docs.keys() for chunk in results
+            )
+            # Make sure the chunk contents are preserved.
+            for i, chunk in enumerate(results):
+                expected = docs[chunk.document_chunk.document_id]
+                assert chunk.document_chunk == DocumentChunkWithoutVectors(
+                    **{
+                        k: getattr(expected, k)  # ods: ignore[getattr]
+                        for k in DocumentChunkWithoutVectors.model_fields
+                    }
                 )
-                # Make sure the chunk contents are preserved.
-                for i, chunk in enumerate(results):
-                    expected = docs[chunk.document_chunk.document_id]
-                    assert chunk.document_chunk == DocumentChunkWithoutVectors(
-                        **{
-                            k: getattr(expected, k)
-                            for k in DocumentChunkWithoutVectors.model_fields
-                        }
-                    )
-                    # Make sure score reporting seems reasonable (it should not be None
-                    # or 0).
-                    assert chunk.score
-                    # Make sure there is some kind of match highlight only for the first
-                    # result. The other results are so bad they're not expected to have
-                    # match highlights.
-                    if i == 0:
-                        assert chunk.match_highlights.get(CONTENT_FIELD_NAME, [])
+                # Make sure score reporting seems reasonable (it should not be None
+                # or 0).
+                assert chunk.score
+                # Make sure there is some kind of match highlight only for the first
+                # result. The other results are so bad they're not expected to have
+                # match highlights.
+                if i == 0:
+                    assert chunk.match_highlights.get(CONTENT_FIELD_NAME, [])
 
     def test_search_empty_index(
         self,
@@ -1753,7 +1730,7 @@ class TestOpenSearchClient:
         # Make sure the chunk contents are preserved.
         assert results[0].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["public-doc"], k)
+                k: getattr(docs["public-doc"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
@@ -1766,7 +1743,7 @@ class TestOpenSearchClient:
         assert results[1].document_chunk.document_id == "private-doc-user-a"
         assert results[1].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["private-doc-user-a"], k)
+                k: getattr(docs["private-doc-user-a"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
@@ -1954,11 +1931,13 @@ class TestOpenSearchClient:
             f"excluding untagged content. Got: {result_ids}"
         )
 
+    @pytest.mark.parametrize("vector_quantization", list(VectorQuantization))
     def test_hybrid_search_with_pipeline_and_filters_returns_chunks_with_related_content_first(
         self,
         test_client: OpenSearchIndexClient,
         search_pipeline: None,  # noqa: ARG002
         monkeypatch: pytest.MonkeyPatch,
+        vector_quantization: VectorQuantization,
     ) -> None:
         """
         Tests search with a normalization pipeline and filters returns chunks
@@ -1969,7 +1948,9 @@ class TestOpenSearchClient:
         _patch_opensearch_match_highlights_disabled(monkeypatch, False)
         tenant_x = TenantState(tenant_id="tenant-x", multitenant=True)
         mappings = DocumentSchema.get_document_schema(
-            vector_dimension=128, multitenant=tenant_x.multitenant
+            vector_dimension=128,
+            multitenant=tenant_x.multitenant,
+            vector_quantization=vector_quantization,
         )
         settings = DocumentSchema.get_index_settings_based_on_environment()
         test_client.create_index(mappings=mappings, settings=settings)
@@ -2047,6 +2028,7 @@ class TestOpenSearchClient:
             # Explicitly pass in an empty list to enforce private doc filtering.
             index_filters=IndexFilters(access_control_list=[], tenant_id=None),
             include_hidden=False,
+            vector_quantization=vector_quantization,
         )
         pipeline_name, _ = get_normalization_pipeline_name_and_config()
 
@@ -2580,15 +2562,13 @@ class TestOpenSearchClient:
 
         # Postcondition.
         assert len(results) == 3
-        assert set(result.document_chunk.chunk_index for result in results) == set(
-            [0, 1, 2]
-        )
+        assert {result.document_chunk.chunk_index for result in results} == {0, 1, 2}
         for result in results:
             # Note each result must be from doc 1, which is not hidden.
             expected_result = doc1_chunks[result.document_chunk.chunk_index]
             assert result.document_chunk == DocumentChunkWithoutVectors(
                 **{
-                    k: getattr(expected_result, k)
+                    k: getattr(expected_result, k)  # ods: ignore[getattr]
                     for k in DocumentChunkWithoutVectors.model_fields
                 }
             )
@@ -2720,7 +2700,7 @@ class TestOpenSearchClient:
         # Make sure the chunk contents are preserved.
         assert results[0].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["public-doc"], k)
+                k: getattr(docs["public-doc"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
@@ -2733,7 +2713,7 @@ class TestOpenSearchClient:
         assert results[1].document_chunk.document_id == "private-doc-user-a"
         assert results[1].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["private-doc-user-a"], k)
+                k: getattr(docs["private-doc-user-a"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
@@ -2741,21 +2721,28 @@ class TestOpenSearchClient:
         assert results[1].match_highlights.get(CONTENT_FIELD_NAME, [])
         assert results[1].score < results[0].score
 
+    @pytest.mark.parametrize("vector_quantization", list(VectorQuantization))
     def test_semantic_search(
         self,
         test_client: OpenSearchIndexClient,
         monkeypatch: pytest.MonkeyPatch,
+        vector_quantization: VectorQuantization,
     ) -> None:
         """
         Tests semantic search with filters for ACL, hidden documents, and tenant
         isolation.
+
+        The score assertions check that quantized fields are rescored with
+        full-precision vectors, allowing floating-point rounding.
         """
         # Precondition.
         _patch_global_tenant_state(monkeypatch, True)
         tenant_x = TenantState(tenant_id="tenant-x", multitenant=True)
         tenant_y = TenantState(tenant_id="tenant-y", multitenant=True)
         mappings = DocumentSchema.get_document_schema(
-            vector_dimension=128, multitenant=tenant_x.multitenant
+            vector_dimension=128,
+            multitenant=tenant_x.multitenant,
+            vector_quantization=vector_quantization,
         )
         settings = DocumentSchema.get_index_settings_based_on_environment()
         test_client.create_index(mappings=mappings, settings=settings)
@@ -2841,6 +2828,7 @@ class TestOpenSearchClient:
                 tenant_id=None,
             ),
             include_hidden=False,
+            vector_quantization=vector_quantization,
         )
 
         # Under test.
@@ -2855,16 +2843,16 @@ class TestOpenSearchClient:
         # Make sure the chunk contents are preserved.
         assert results[0].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["public-doc"], k)
+                k: getattr(docs["public-doc"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
-        assert results[0].score == 1.0
+        assert results[0].score == pytest.approx(1.0, rel=0, abs=1e-6)
         # Same for the second result.
         assert results[1].document_chunk.document_id == "private-doc-user-a"
         assert results[1].document_chunk == DocumentChunkWithoutVectors(
             **{
-                k: getattr(docs["private-doc-user-a"], k)
+                k: getattr(docs["private-doc-user-a"], k)  # ods: ignore[getattr]
                 for k in DocumentChunkWithoutVectors.model_fields
             }
         )
@@ -2941,9 +2929,9 @@ class TestSearchFailureMetrics:
         # The timed-out search was recorded as an error and was NOT observed in
         # the latency histograms.
         assert record_error_mock.call_count == 1
-        recorded_search_type, recorded_exc = record_error_mock.call_args.args
+        recorded_search_type, recorded_error_type = record_error_mock.call_args.args
         assert recorded_search_type == OpenSearchSearchType.HYBRID
-        assert isinstance(recorded_exc, OpenSearchServerSideTimeout)
+        assert recorded_error_type == OpenSearchServerSideTimeout.__name__
         assert observe_mock.call_count == 0
 
     def test_search_for_document_ids_records_error_on_server_side_timeout(
@@ -2970,9 +2958,9 @@ class TestSearchFailureMetrics:
 
         # Postcondition.
         assert record_error_mock.call_count == 1
-        recorded_search_type, recorded_exc = record_error_mock.call_args.args
+        recorded_search_type, recorded_error_type = record_error_mock.call_args.args
         assert recorded_search_type == OpenSearchSearchType.KEYWORD
-        assert isinstance(recorded_exc, OpenSearchServerSideTimeout)
+        assert recorded_error_type == OpenSearchServerSideTimeout.__name__
         assert observe_mock.call_count == 0
 
     @staticmethod
@@ -3031,7 +3019,11 @@ class TestSearchFailureMetrics:
         search_after: list[object] | None = None
         while True:
             chunks, search_after, pit_id = test_client.fetch_chunks_for_doc_ids(
-                pit_id, doc_ids, search_after=search_after, page_size=4
+                pit_id,
+                doc_ids,
+                tenant_state=tenant_state,
+                search_after=search_after,
+                page_size=4,
             )
             seen.extend((c.document_id, c.chunk_index) for c in chunks)
             if search_after is None:
@@ -3054,7 +3046,7 @@ class TestSearchFailureMetrics:
 
         stale_pit = test_client.open_pit()
         chunks, search_after, stale_pit = test_client.fetch_chunks_for_doc_ids(
-            stale_pit, doc_ids, page_size=4
+            stale_pit, doc_ids, tenant_state=tenant_state, page_size=4
         )
         seen: list[tuple[str, int]] = [(c.document_id, c.chunk_index) for c in chunks]
         assert search_after is not None
@@ -3065,7 +3057,11 @@ class TestSearchFailureMetrics:
         pit_id = stale_pit
         while True:
             chunks, search_after, pit_id = test_client.fetch_chunks_for_doc_ids(
-                pit_id, doc_ids, search_after=search_after, page_size=4
+                pit_id,
+                doc_ids,
+                tenant_state=tenant_state,
+                search_after=search_after,
+                page_size=4,
             )
             seen.extend((c.document_id, c.chunk_index) for c in chunks)
             if search_after is None:
@@ -3095,7 +3091,9 @@ class TestSearchFailureMetrics:
 
         seen = [
             (c.document_id, c.chunk_index)
-            for page in test_client.iter_chunks_for_doc_ids(doc_ids, page_size=4)
+            for page in test_client.iter_chunks_for_doc_ids(
+                doc_ids, tenant_state=tenant_state, page_size=4
+            )
             for c in page
         ]
 
@@ -3125,7 +3123,14 @@ class TestSearchFailureMetrics:
         monkeypatch.setattr(test_client._client, "search", mock_search)
 
         with pytest.raises(NotFoundError):
-            test_client.fetch_chunks_for_doc_ids(pit_id, ["doc-a"], page_size=4)
+            test_client.fetch_chunks_for_doc_ids(
+                pit_id,
+                ["doc-a"],
+                tenant_state=TenantState(
+                    tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=False
+                ),
+                page_size=4,
+            )
         assert mock_search.call_count == 2  # original attempt + one reopened retry
 
     def test_pit_scan_raises_on_server_timeout(
@@ -3147,4 +3152,194 @@ class TestSearchFailureMetrics:
         )
 
         with pytest.raises(OpenSearchServerSideTimeout):
-            test_client.fetch_chunks_for_doc_ids(pit_id, ["doc-a"], page_size=4)
+            test_client.fetch_chunks_for_doc_ids(
+                pit_id,
+                ["doc-a"],
+                tenant_state=TenantState(
+                    tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=False
+                ),
+                page_size=4,
+            )
+
+
+class TestIndexReclaimPrimitive:
+    """count_by_query + reclaim_index_data (the old-index deletion primitive)."""
+
+    def _create_mt_index(
+        self, client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _patch_global_tenant_state(monkeypatch, True)
+        mappings = DocumentSchema.get_document_schema(
+            vector_dimension=128, multitenant=True
+        )
+        settings = DocumentSchema.get_index_settings_based_on_environment()
+        client.create_index(mappings=mappings, settings=settings)
+
+    def _index_docs(
+        self,
+        client: OpenSearchIndexClient,
+        tenant_state: TenantState,
+        prefix: str,
+        count: int,
+    ) -> None:
+        for i in range(count):
+            client.index_document(
+                document=_create_test_document_chunk(
+                    document_id=f"{prefix}-{i}",
+                    content="content",
+                    tenant_state=tenant_state,
+                ),
+                tenant_state=tenant_state,
+            )
+
+    @staticmethod
+    def _tenant_term(tenant_id: str) -> dict[str, Any]:
+        return {"query": {"term": {TENANT_ID_FIELD_NAME: {"value": tenant_id}}}}
+
+    def test_count_by_query(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._create_mt_index(test_client, monkeypatch)
+        ts = TenantState(tenant_id=f"tenant_{uuid.uuid4().hex}", multitenant=True)
+        self._index_docs(test_client, ts, "doc", 3)
+        test_client.refresh_index()
+
+        assert test_client.count_by_query({"query": {"match_all": {}}}) == 3
+        assert test_client.count_by_query(self._tenant_term(ts.tenant_id)) == 3
+
+    def test_count_by_query_raises_on_shard_failure(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A partial count (shard failure) must raise, not under-report — it gates a
+        destructive finalize, so it fails closed."""
+        self._create_mt_index(test_client, monkeypatch)
+        monkeypatch.setattr(
+            test_client._client,
+            "count",
+            lambda *_, **__: {
+                "count": 3,
+                "_shards": {"total": 5, "successful": 4, "failed": 1},
+            },
+        )
+        with pytest.raises(RuntimeError):
+            test_client.count_by_query({"query": {"match_all": {}}})
+
+    def test_reclaim_single_tenant_drops_whole_index(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._create_mt_index(test_client, monkeypatch)
+        ts = TenantState(tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=True)
+        self._index_docs(test_client, ts, "doc", 2)
+        test_client.refresh_index()
+
+        outcome = reclaim_index_data(
+            test_client._index_name,
+            TenantState(tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=False),
+        )
+
+        assert outcome == ReclaimOutcome.COMPLETE
+        assert test_client.index_exists() is False
+
+    def test_reclaim_multi_tenant_deletes_only_that_tenant(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._create_mt_index(test_client, monkeypatch)
+        tenant_a = TenantState(tenant_id=f"tenant_{uuid.uuid4().hex}", multitenant=True)
+        tenant_b = TenantState(tenant_id=f"tenant_{uuid.uuid4().hex}", multitenant=True)
+        self._index_docs(test_client, tenant_a, "a", 3)
+        self._index_docs(test_client, tenant_b, "b", 2)
+        test_client.refresh_index()
+
+        outcome = reclaim_index_data(test_client._index_name, tenant_a)
+        test_client.refresh_index()
+
+        assert outcome == ReclaimOutcome.COMPLETE
+        assert test_client.count_by_query(self._tenant_term(tenant_a.tenant_id)) == 0
+        # The shared index and the other tenant's slice are untouched.
+        assert test_client.count_by_query(self._tenant_term(tenant_b.tenant_id)) == 2
+        assert test_client.index_exists() is True
+
+    def test_reclaim_incomplete_when_docs_remain(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If a post-delete count still reports leftovers (a partial delete), the
+        outcome is INCOMPLETE so the beat task retries next tick."""
+        self._create_mt_index(test_client, monkeypatch)
+        ts = TenantState(tenant_id=f"tenant_{uuid.uuid4().hex}", multitenant=True)
+        self._index_docs(test_client, ts, "doc", 1)
+        test_client.refresh_index()
+
+        monkeypatch.setattr(OpenSearchIndexClient, "count_by_query", lambda *_: 3)
+        outcome = reclaim_index_data(test_client._index_name, ts)
+        assert outcome == ReclaimOutcome.INCOMPLETE
+
+    def test_reclaim_missing_index_is_complete(
+        self,
+        opensearch_available: None,  # noqa: ARG002
+    ) -> None:
+        missing = f"test_missing_{uuid.uuid4().hex[:8]}"
+        assert (
+            reclaim_index_data(
+                missing, TenantState(tenant_id="tenant_x", multitenant=True)
+            )
+            == ReclaimOutcome.COMPLETE
+        )
+        assert (
+            reclaim_index_data(
+                missing, TenantState(tenant_id="tenant_x", multitenant=False)
+            )
+            == ReclaimOutcome.COMPLETE
+        )
+
+    def test_delete_by_query_refresh_makes_deletes_visible(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """refresh=True makes the deletions immediately visible to a follow-up count;
+        without it the count would read stale."""
+        self._create_mt_index(test_client, monkeypatch)
+        ts = TenantState(tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=True)
+        self._index_docs(test_client, ts, "doc", 2)
+        test_client.refresh_index()
+
+        deleted = test_client.delete_by_query(
+            {"query": {"match_all": {}}}, refresh=True
+        )
+
+        # No manual refresh before this count — refresh=True must have made it visible.
+        assert deleted == 2
+        assert test_client.count_by_query({"query": {"match_all": {}}}) == 0
+
+    def test_delete_by_query_max_docs_bounds_deletion(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._create_mt_index(test_client, monkeypatch)
+        ts = TenantState(tenant_id=POSTGRES_DEFAULT_SCHEMA, multitenant=True)
+        self._index_docs(test_client, ts, "doc", 5)
+        test_client.refresh_index()
+
+        deleted = test_client.delete_by_query(
+            {"query": {"match_all": {}}}, refresh=True, max_docs=2
+        )
+        assert deleted == 2
+        assert test_client.count_by_query({"query": {"match_all": {}}}) == 3
+
+    def test_reclaim_multi_tenant_drains_over_multiple_calls(
+        self, test_client: OpenSearchIndexClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tenant larger than the per-call batch drains over repeated calls —
+        INCOMPLETE until the last batch, then COMPLETE (the whale guard)."""
+        self._create_mt_index(test_client, monkeypatch)
+        monkeypatch.setattr(
+            "onyx.document_index.opensearch.index_reclaim.OLD_INDEX_RECLAIM_DELETE_BATCH_SIZE",
+            2,
+        )
+        ts = TenantState(tenant_id=f"tenant_{uuid.uuid4().hex}", multitenant=True)
+        self._index_docs(test_client, ts, "doc", 5)
+        test_client.refresh_index()
+
+        name = test_client._index_name
+        # 5 docs, batch 2: 3 left, then 1 left, then 0.
+        assert reclaim_index_data(name, ts) == ReclaimOutcome.INCOMPLETE
+        assert reclaim_index_data(name, ts) == ReclaimOutcome.INCOMPLETE
+        assert reclaim_index_data(name, ts) == ReclaimOutcome.COMPLETE
+        assert test_client.count_by_query(self._tenant_term(ts.tenant_id)) == 0

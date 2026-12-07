@@ -27,7 +27,6 @@ Usage (kubernetes):
 
 Pass --dry-run to preview changes without committing.
 Pass --include-embedding to also rotate keys on embedding_provider rows.
-Pass --include-voice to also rotate keys on voice_provider rows.
 Pass --tenant-id to target a single tenant instead of all tenants.
 """
 
@@ -40,14 +39,17 @@ sys.path.append(parent_dir)
 
 from sqlalchemy import select  # noqa: E402
 
-from onyx.db.engine.sql_engine import get_session_with_tenant  # noqa: E402
-from onyx.db.engine.sql_engine import SqlEngine  # noqa: E402
+from onyx.db.engine.sql_engine import (  # noqa: E402
+    SqlEngine,
+    get_session_with_tenant,
+)
 from onyx.db.engine.tenant_utils import get_all_tenant_ids  # noqa: E402
-from onyx.db.models import CloudEmbeddingProvider  # noqa: E402
-from onyx.db.models import LLMProvider  # noqa: E402
-from onyx.db.models import VoiceProvider  # noqa: E402
+from onyx.db.models import (  # noqa: E402
+    CloudEmbeddingProvider,
+    LLMProvider,
+)
 from onyx.utils.variable_functionality import (  # noqa: E402
-    set_is_ee_based_on_env_variable,
+    set_is_ee_if_available,
 )
 
 PROVIDER_ALIASES: dict[str, set[str]] = {
@@ -63,7 +65,6 @@ def _rotate_llm_providers(
     new_key: str,
     dry_run: bool,
     include_embedding: bool,
-    include_voice: bool,
 ) -> dict[str, int]:
     """Returns {table_name: count_of_rows_rotated}."""
     counts: dict[str, int] = {}
@@ -127,34 +128,6 @@ def _rotate_llm_providers(
             if rotated:
                 counts["embedding_provider"] = rotated
 
-        # --- voice_provider ---
-        if include_voice:
-            voice_rows = db_session.execute(select(VoiceProvider)).scalars().all()
-            rotated = 0
-            for row in voice_rows:
-                if row.provider_type not in provider_names:
-                    continue
-                if row.api_key is None:
-                    continue
-                try:
-                    decrypted = row.api_key.get_value(apply_mask=False)
-                except Exception as e:
-                    print(
-                        f"  WARN: voice_provider id={row.id} name={row.name!r} "
-                        f"— could not decrypt: {e}"
-                    )
-                    continue
-                if decrypted == old_key:
-                    if not dry_run:
-                        row.api_key = new_key  # ty: ignore[invalid-assignment]
-                    rotated += 1
-                    print(
-                        f"  {'[DRY RUN] ' if dry_run else ''}"
-                        f"voice_provider id={row.id} name={row.name!r} -> rotated"
-                    )
-            if rotated:
-                counts["voice_provider"] = rotated
-
         if not dry_run:
             db_session.commit()
 
@@ -186,11 +159,6 @@ def main() -> None:
         action="store_true",
         help="Also rotate keys in the embedding_provider table.",
     )
-    parser.add_argument(
-        "--include-voice",
-        action="store_true",
-        help="Also rotate keys in the voice_provider table.",
-    )
 
     parser.add_argument(
         "--tenant-id",
@@ -204,7 +172,7 @@ def main() -> None:
     for p in args.provider:
         provider_names |= PROVIDER_ALIASES[p]
 
-    set_is_ee_based_on_env_variable()
+    set_is_ee_if_available()
     SqlEngine.init_engine(pool_size=5, max_overflow=2)
 
     if args.dry_run:
@@ -220,7 +188,6 @@ def main() -> None:
     print(
         f"Tables: llm_provider"
         f"{', embedding_provider' if args.include_embedding else ''}"
-        f"{', voice_provider' if args.include_voice else ''}"
     )
     print()
 
@@ -237,7 +204,6 @@ def main() -> None:
                 new_key=args.new_key,
                 dry_run=args.dry_run,
                 include_embedding=args.include_embedding,
-                include_voice=args.include_voice,
             )
             if not counts:
                 print("  (no matching keys)")

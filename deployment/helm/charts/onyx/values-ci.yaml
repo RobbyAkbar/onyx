@@ -1,9 +1,6 @@
-# Values overlay for the Craft K8s CI lane (pr-craft-k8s-tests.yml).
-#
-# The workflow installs the chart into a kind cluster so the Craft tests run
-# against a real deployed API, Celery workers, sandbox proxy, and sandbox pods.
-# Keep this overlay representative while sizing nonessential components down for
-# the CI runner.
+# Values overlay for the chart render tests
+# (backend/tests/external_dependency_unit/craft_helm). Keep it representative of
+# a deployment with sandboxes while sizing nonessential components down.
 
 vectorDB:
   enabled: true
@@ -31,19 +28,13 @@ ingress:
 letsencrypt:
   enabled: false
 
-codeInterpreter:
-  enabled: false
-
 configMap:
-  ENABLE_CRAFT: "true"
   INTEGRATION_TESTS_MODE: "true"
   DISABLE_TELEMETRY: "true"
-  # EE so tier-gated routes work (test_skill_push user-groups); license seeded by the workflow.
-  ENABLE_PAID_ENTERPRISE_EDITION_FEATURES: "true"
   # No model server in this lane; skips the GPU-status probe that would hang API startup.
   DISABLE_MODEL_SERVER: "true"
   # Sandbox pods call the chart-managed API service, matching production.
-  SANDBOX_API_SERVER_URL: "http://onyx-api-service.onyx.svc.cluster.local:8080"
+  ONYX_SERVER_URL: "http://onyx-api-service.onyx.svc.cluster.local:8080"
   # Sandbox image the kind cluster pulls (built+pushed by the CI workflow).
   SANDBOX_CONTAINER_IMAGE: "localhost:5001/onyx-sandbox:ci"
   # Tiny requests so the sandbox pod schedules alongside the full Onyx stack on
@@ -103,10 +94,6 @@ auth:
     values:
       opensearch_admin_username: "admin"
       opensearch_admin_password: "OpenSearch1!"
-  sandboxPushSecret:
-    enabled: true
-    values:
-      private_key: ""
 
 # Keep MinIO chart-backed in CI so the workflow exercises chart object-storage
 # wiring, but size it down for the CI runner.
@@ -117,15 +104,21 @@ minio:
     requests:
       memory: 256Mi
 
-# Web image isn't built for this lane; the Craft tests drive the API directly.
+# The render tests do not need the web server.
 webserver:
   replicaCount: 0
 
 api:
   replicaCount: 1
-  # The workflow runs `alembic upgrade head` once after Postgres is reachable.
-  # Keep API startup from racing that centralized migration step.
-  runStartupMigrations: false
+  runStartupMigrations: true
+  # The API port opens only after startup migrations finish and Uvicorn starts.
+  # This makes rollout status a reliable migration-completion barrier.
+  readinessProbe:
+    tcpSocket:
+      port: api-server-port
+    periodSeconds: 2
+    timeoutSeconds: 1
+    failureThreshold: 180
   resources:
     requests:
       cpu: 250m

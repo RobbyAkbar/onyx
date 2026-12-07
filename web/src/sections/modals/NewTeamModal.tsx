@@ -1,13 +1,15 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
 import type { Route } from "next";
+import { useNavigation, useSearchParams } from "@opal/navigation";
+import { IconLoader } from "@opal/loaders";
+import { useState, useEffect } from "react";
+import { useTranslations } from "next-intl";
 import { Button, Text } from "@opal/components";
-import { InputErrorText } from "@opal/layouts";
-import Modal from "@/refresh-components/Modal";
-import { toast } from "@/hooks/useToast";
+import { InputErrorText, toast } from "@opal/layouts";
+import { Modal } from "@opal/components";
 import { useUser } from "@/providers/UserProvider";
+import { useSettings } from "@/lib/settings/hooks";
 import { useModalContext } from "@/components/context/ModalContext";
 import {
   SvgArrowRight,
@@ -15,8 +17,8 @@ import {
   SvgCheckCircle,
   SvgOrganization,
   SvgPlus,
-  SvgSimpleLoader,
 } from "@opal/icons";
+import type { ErrorResponseBody } from "@/lib/fetcher";
 export interface TenantByDomainResponse {
   tenant_id: string;
   number_of_users: number;
@@ -24,6 +26,7 @@ export interface TenantByDomainResponse {
 }
 
 export default function NewTeamModal() {
+  const t = useTranslations("admin.modals.newTeam");
   const { showNewTeamModal, setShowNewTeamModal } = useModalContext();
   const [existingTenant, setExistingTenant] =
     useState<TenantByDomainResponse | null>(null);
@@ -34,24 +37,15 @@ export default function NewTeamModal() {
 
   const { user } = useUser();
   const appDomain = user?.email.split("@")[1] ?? "";
-  const router = useRouter();
+  const navigation = useNavigation();
   const searchParams = useSearchParams();
-
-  useEffect(() => {
-    const hasNewTeamParam = searchParams?.has("new_team");
-    if (hasNewTeamParam) {
-      setShowNewTeamModal(true);
-      fetchTenantInfo();
-
-      // Remove the new_team parameter from the URL without page reload
-      const newParams = new URLSearchParams(searchParams?.toString() || "");
-      newParams.delete("new_team");
-      const newUrl =
-        window.location.pathname +
-        (newParams.toString() ? `?${newParams.toString()}` : "");
-      window.history.replaceState({}, "", newUrl);
-    }
-  }, [searchParams, setShowNewTeamModal]);
+  // The playground asks "join or start a new team" before the tenant exists
+  // (/auth/error), and its "join" must not request an invite. No modal there.
+  // The server always sends `is_playground`: undefined means the settings have
+  // not arrived (still loading, or the request failed), not "cloud".
+  const { is_playground } = useSettings();
+  const settingsLoaded = is_playground !== undefined;
+  const isPlayground = is_playground === true;
 
   const fetchTenantInfo = async () => {
     setIsLoading(true);
@@ -62,22 +56,48 @@ export default function NewTeamModal() {
       if (!response.ok) {
         throw new Error(`Failed to fetch team info: ${response.status}`);
       }
-      const responseJson = await response.json();
+      const responseJson: TenantByDomainResponse | null = await response.json();
       if (!responseJson) {
         setShowNewTeamModal(false);
         setExistingTenant(null);
         return;
       }
 
-      const data = responseJson as TenantByDomainResponse;
+      const data = responseJson;
       setExistingTenant(data);
     } catch (error) {
       console.error("Failed to fetch tenant info:", error);
-      setError("Could not retrieve team information. Please try again later.");
+      setError(t("loadError.message"));
     } finally {
       setIsLoading(false);
     }
   };
+
+  useEffect(() => {
+    const hasNewTeamParam = searchParams?.has("new_team");
+    if (hasNewTeamParam && settingsLoaded) {
+      if (!isPlayground) {
+        setShowNewTeamModal(true);
+        fetchTenantInfo();
+      }
+
+      // Remove the new_team parameter from the URL without page reload
+      const newParams = new URLSearchParams(searchParams?.toString() || "");
+      newParams.delete("new_team");
+      const newUrl =
+        window.location.pathname +
+        (newParams.toString() ? `?${newParams.toString()}` : "");
+      // SAFETY: the current pathname with its query trimmed is a page of the
+      // app.
+      navigation.go(newUrl as Route, { replace: true, shallow: true });
+    }
+  }, [
+    searchParams,
+    setShowNewTeamModal,
+    navigation,
+    isPlayground,
+    settingsLoaded,
+  ]);
 
   const handleRequestInvite = async () => {
     if (!existingTenant) return;
@@ -95,17 +115,21 @@ export default function NewTeamModal() {
       });
 
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
+        const errorData: ErrorResponseBody = await response
+          .json()
+          .catch(() => ({}));
         throw new Error(
-          errorData.detail || errorData.message || "Failed to request invite"
+          errorData.detail ||
+            errorData.message ||
+            t("requestError.responseFallback")
         );
       }
 
       setHasRequestedInvite(true);
-      toast.success("Your invite request has been sent to the team admin.");
+      toast.success(t("inviteRequestedToast.message"));
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : "Failed to request an invite";
+        error instanceof Error ? error.message : t("requestError.message");
       setError(message);
       toast.error(message);
     } finally {
@@ -114,8 +138,8 @@ export default function NewTeamModal() {
   };
 
   const handleContinueToNewOrg = () => {
-    const newUrl = window.location.pathname;
-    router.replace(newUrl as Route);
+    // The `new_team` query is already gone, so only the page's data is stale.
+    navigation.refresh();
     setShowNewTeamModal(false);
   };
 
@@ -125,12 +149,14 @@ export default function NewTeamModal() {
   };
 
   // Only render if showNewTeamModal is true
-  if (!showNewTeamModal || isLoading) return null;
+  if (!showNewTeamModal || isLoading || !settingsLoaded || isPlayground) {
+    return null;
+  }
 
   const headerIcon = hasRequestedInvite ? SvgCheckCircle : SvgOrganization;
   const headerTitle = hasRequestedInvite
-    ? "Join Request Sent"
-    : `We found an existing team for ${appDomain}`;
+    ? t("header.requestSentTitle")
+    : t("header.title", { domain: appDomain });
 
   return (
     <Modal
@@ -151,11 +177,11 @@ export default function NewTeamModal() {
             <InputErrorText>{error}</InputErrorText>
           ) : hasRequestedInvite ? (
             <Text font="main-ui-body" color="text-04">
-              {`Your join request has been sent. You can explore as your own team while waiting for an admin of ${appDomain} to approve your request.`}
+              {t("requestSentBody", { domain: appDomain })}
             </Text>
           ) : (
             <Text font="main-ui-body" color="text-03">
-              {`Your join request can be approved by any admin of ${appDomain}.`}
+              {t("body", { domain: appDomain })}
             </Text>
           )}
         </Modal.Body>
@@ -167,7 +193,7 @@ export default function NewTeamModal() {
               width="full"
               rightIcon={SvgArrowRight}
             >
-              Continue with new team
+              {t("continueButton.label")}
             </Button>
           ) : hasRequestedInvite ? (
             <Button
@@ -175,7 +201,7 @@ export default function NewTeamModal() {
               width="full"
               rightIcon={SvgArrowRight}
             >
-              Try Onyx while waiting
+              {t("tryOnyxButton.label")}
             </Button>
           ) : (
             <>
@@ -183,11 +209,11 @@ export default function NewTeamModal() {
                 disabled={isSubmitting}
                 onClick={handleRequestInvite}
                 width="full"
-                icon={isSubmitting ? SvgSimpleLoader : SvgArrowUp}
+                icon={isSubmitting ? IconLoader : SvgArrowUp}
               >
                 {isSubmitting
-                  ? "Sending request..."
-                  : "Request to join your team"}
+                  ? t("requestButton.pendingLabel")
+                  : t("requestButton.label")}
               </Button>
               <Button
                 onClick={handleContinueToNewOrg}
@@ -195,7 +221,7 @@ export default function NewTeamModal() {
                 icon={SvgPlus}
                 prominence="secondary"
               >
-                Continue with new team
+                {t("continueButton.label")}
               </Button>
             </>
           )}

@@ -1,8 +1,8 @@
-{{- if and (eq (include "onyx.craftEnabled" .) "true") (gt (int ((.Values.sandboxProxy | default dict).replicaCount | default 1)) 1) }}
+{{- if and (include "onyx.sandboxProxyEnabled" .) (gt (int ((.Values.sandboxProxy | default dict).replicaCount | default 1)) 1) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "onyx.fullname" . }}-sandbox-proxy
+  name: {{ include "onyx.resourceName" (list . "sandbox-proxy") }}
   labels:
     {{- include "onyx.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-proxy

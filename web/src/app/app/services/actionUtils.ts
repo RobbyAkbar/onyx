@@ -1,6 +1,6 @@
 import { JSX } from "react";
 import type { IconProps } from "@opal/types";
-import { ToolSnapshot } from "@/lib/tools/interfaces";
+import { ToolSnapshot } from "@/lib/tools/types";
 import {
   SvgCpu,
   SvgGlobe,
@@ -8,14 +8,12 @@ import {
   SvgLink,
   SvgSearch,
   SvgServer,
-  SvgTerminal,
 } from "@opal/icons";
 
 // Helper functions to identify specific tools
 const isSearchTool = (tool: ToolSnapshot): boolean => {
   return (
     tool.in_code_tool_id === "SearchTool" ||
-    tool.name === "run_search" ||
     tool.display_name?.toLowerCase().includes("search tool")
   );
 };
@@ -49,22 +47,6 @@ const isOpenUrlTool = (tool: ToolSnapshot): boolean => {
   );
 };
 
-const isCodeInterpreterTool = (tool: ToolSnapshot): boolean => {
-  return (
-    tool.in_code_tool_id === "PythonTool" ||
-    tool.name === "python" ||
-    tool.display_name?.toLowerCase().includes("code interpreter")
-  );
-};
-
-const isCodingAgentTool = (tool: ToolSnapshot): boolean => {
-  return (
-    tool.in_code_tool_id === "CodingAgentTool" ||
-    tool.name === "coding_agent" ||
-    tool.display_name?.toLowerCase().includes("coding agent")
-  );
-};
-
 export function getIconForAction(
   action: ToolSnapshot
 ): (props: IconProps) => JSX.Element {
@@ -73,8 +55,6 @@ export function getIconForAction(
   if (isImageGenerationTool(action)) return SvgImage;
   if (isKnowledgeGraphTool(action)) return SvgServer;
   if (isOpenUrlTool(action)) return SvgLink;
-  if (isCodeInterpreterTool(action)) return SvgTerminal;
-  if (isCodingAgentTool(action)) return SvgCpu;
   return SvgCpu;
 }
 

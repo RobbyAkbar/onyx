@@ -4,17 +4,21 @@ per-provider client construction, and OAuth state/CSRF validation. No DB, no
 network, no live IdP."""
 
 from types import SimpleNamespace
-from typing import Any
-from typing import cast
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import Response
 from sqlalchemy.orm import Session
 
-from onyx.auth.users import CSRF_TOKEN_COOKIE_NAME
-from onyx.auth.users import CSRF_TOKEN_KEY
-from onyx.auth.users import decode_and_validate_oauth_state
-from onyx.auth.users import generate_csrf_token
-from onyx.auth.users import generate_state_token
+from onyx.auth import users
+from onyx.auth.users import (
+    CSRF_TOKEN_COOKIE_NAME,
+    CSRF_TOKEN_KEY,
+    decode_and_validate_oauth_state,
+    generate_csrf_token,
+    generate_state_token,
+)
 from onyx.db.enums import SSOProviderType
 from onyx.db.models import SSOProvider
 from onyx.error_handling.exceptions import OnyxError
@@ -27,17 +31,29 @@ _OIDC_CONFIG = {
     "openid_config_url": "https://idp.example.com/.well-known/openid-configuration",
 }
 _GOOGLE_CONFIG = {"client_id": "gid", "client_secret": "gsecret"}
+
+
+@pytest.fixture(autouse=True)
+def _stub_idp_url_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests build clients from fake IdP URLs and stay off the network. The
+    # URL guard's own DNS/SSRF checks live in test_sso_url_guard.
+    monkeypatch.setattr(oidc_multi, "validate_idp_url", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        oidc_multi, "validate_discovered_endpoints", lambda *_a, **_k: None
+    )
+
+
 _DB = cast(Session, object())
 _TEST_SECRET = "unit-test-secret"
 
 
 def _provider(**overrides: object) -> SSOProvider:
-    base: dict[str, Any] = dict(
-        name="okta",
-        provider_type=SSOProviderType.OIDC,
-        allowed_email_domains=["companya.com"],
-        config=make_mock_sensitive_value(dict(_OIDC_CONFIG)),
-    )
+    base: dict[str, Any] = {
+        "name": "okta",
+        "provider_type": SSOProviderType.OIDC,
+        "allowed_email_domains": ["companya.com"],
+        "config": make_mock_sensitive_value(dict(_OIDC_CONFIG)),
+    }
     base.update(overrides)
     return cast(SSOProvider, SimpleNamespace(**base))
 
@@ -49,7 +65,13 @@ def test_resolve_oidc_returns_config(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     resolved, config = oidc_multi._resolve_oidc_provider(_DB, "okta")
     assert resolved is provider
-    assert config == dict(_OIDC_CONFIG)
+    assert config == {
+        **_OIDC_CONFIG,
+        "legacy_callback": False,
+        "require_verified_email": False,
+        "pkce_enabled": False,
+        "scopes": [],
+    }
 
 
 def test_resolve_google_returns_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,7 +84,12 @@ def test_resolve_google_returns_config(monkeypatch: pytest.MonkeyPatch) -> None:
         oidc_multi, "fetch_sso_provider_by_name", lambda **_kw: provider
     )
     _resolved, config = oidc_multi._resolve_oidc_provider(_DB, "google")
-    assert config == dict(_GOOGLE_CONFIG)
+    assert config == {
+        **_GOOGLE_CONFIG,
+        "legacy_callback": False,
+        "pkce_enabled": False,
+        "scopes": [],
+    }
 
 
 def test_resolve_fail_closed_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,6 +153,78 @@ def test_build_client_oidc_uses_provider_name(monkeypatch: pytest.MonkeyPatch) -
     assert client.name == "okta"
 
 
+def _openid_stub_with_discovery(scopes_supported: list[str] | None) -> Any:
+    class _FakeOpenID:
+        def __init__(
+            self,
+            _client_id: str,
+            _client_secret: str,
+            _config_url: str,
+            *,
+            name: str,
+            base_scopes: list[str] | None = None,
+            **_kwargs: Any,
+        ) -> None:
+            self.name = name
+            self.base_scopes = list(base_scopes or [])
+            self.openid_configuration: dict[str, Any] = (
+                {}
+                if scopes_supported is None
+                else {"scopes_supported": scopes_supported}
+            )
+
+    return _FakeOpenID
+
+
+def test_offline_access_dropped_when_idp_does_not_advertise_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Amazon Cognito advertises scopes_supported without offline_access and
+    # rejects the whole authorize request when it is included.
+    monkeypatch.setattr(
+        oidc_multi,
+        "VerifiedEmailOpenID",
+        _openid_stub_with_discovery(["openid", "email", "profile"]),
+    )
+    client = oidc_multi._build_client(_provider(), dict(_OIDC_CONFIG))
+    assert "offline_access" not in (client.base_scopes or [])
+
+
+def test_offline_access_kept_when_idp_advertises_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        oidc_multi,
+        "VerifiedEmailOpenID",
+        _openid_stub_with_discovery(["openid", "email", "offline_access"]),
+    )
+    client = oidc_multi._build_client(_provider(), dict(_OIDC_CONFIG))
+    assert "offline_access" in (client.base_scopes or [])
+
+
+def test_offline_access_kept_when_discovery_has_no_scopes_supported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        oidc_multi, "VerifiedEmailOpenID", _openid_stub_with_discovery(None)
+    )
+    client = oidc_multi._build_client(_provider(), dict(_OIDC_CONFIG))
+    assert "offline_access" in (client.base_scopes or [])
+
+
+def test_explicitly_configured_offline_access_is_never_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        oidc_multi,
+        "VerifiedEmailOpenID",
+        _openid_stub_with_discovery(["openid", "email"]),
+    )
+    config = {**_OIDC_CONFIG, "scopes": ["openid", "email", "offline_access"]}
+    client = oidc_multi._build_client(_provider(), config)
+    assert "offline_access" in (client.base_scopes or [])
+
+
 @pytest.mark.asyncio
 async def test_client_cache_hits_and_rebuilds_on_config_change(
     monkeypatch: pytest.MonkeyPatch,
@@ -157,7 +256,12 @@ def test_decode_state_accepts_valid() -> None:
     state = generate_state_token(
         {"next_url": "/", "provider_name": "okta", CSRF_TOKEN_KEY: csrf}, _TEST_SECRET
     )
-    request = cast(Any, SimpleNamespace(cookies={CSRF_TOKEN_COOKIE_NAME: csrf}))
+    request = cast(
+        Any,
+        SimpleNamespace(
+            cookies={CSRF_TOKEN_COOKIE_NAME: csrf}, state=SimpleNamespace()
+        ),
+    )
     data = decode_and_validate_oauth_state(
         request=request,
         state_value=state,
@@ -188,7 +292,12 @@ def test_decode_state_rejects_wrong_provider() -> None:
     state = generate_state_token(
         {"next_url": "/", "provider_name": "okta", CSRF_TOKEN_KEY: csrf}, _TEST_SECRET
     )
-    request = cast(Any, SimpleNamespace(cookies={CSRF_TOKEN_COOKIE_NAME: csrf}))
+    request = cast(
+        Any,
+        SimpleNamespace(
+            cookies={CSRF_TOKEN_COOKIE_NAME: csrf}, state=SimpleNamespace()
+        ),
+    )
     with pytest.raises(OnyxError):
         decode_and_validate_oauth_state(
             request=request,
@@ -207,3 +316,315 @@ def test_decode_state_rejects_bad_jwt() -> None:
             state_secret=_TEST_SECRET,
             expected_provider_name="okta",
         )
+
+
+# ---------------------------------------------------------------------------
+# Legacy callback routing: migrated rows keep the redirect URI their IdP
+# client already allowlists, so upgrading never requires an IdP console edit.
+# ---------------------------------------------------------------------------
+
+
+def test_callback_uri_parametric_by_default() -> None:
+    provider = _provider()
+    assert oidc_multi._callback_uri(provider, dict(_OIDC_CONFIG)).endswith(
+        "/api/auth/oidc/okta/callback"
+    )
+
+
+def test_callback_uri_legacy_oidc() -> None:
+    provider = _provider()
+    config: dict[str, object] = {**_OIDC_CONFIG, "legacy_callback": True}
+    uri = oidc_multi._callback_uri(provider, config)
+    assert uri.endswith("/auth/oidc/callback")
+    assert "/api/" not in uri
+
+
+def test_callback_uri_legacy_google() -> None:
+    provider = _provider(name="google", provider_type=SSOProviderType.GOOGLE_OAUTH)
+    config: dict[str, object] = {**_GOOGLE_CONFIG, "legacy_callback": True}
+    uri = oidc_multi._callback_uri(provider, config)
+    assert uri.endswith("/auth/oauth/callback")
+    assert "/api/" not in uri
+
+
+def test_validate_config_accepts_legacy_callback_for_oauth_types() -> None:
+    from onyx.db.sso_provider import validate_sso_config
+
+    oidc = validate_sso_config(
+        SSOProviderType.OIDC, {**_OIDC_CONFIG, "legacy_callback": True}
+    )
+    assert oidc["legacy_callback"] is True
+    google = validate_sso_config(
+        SSOProviderType.GOOGLE_OAUTH, {**_GOOGLE_CONFIG, "legacy_callback": True}
+    )
+    assert google["legacy_callback"] is True
+    # Omitting the flag stays valid and defaults off.
+    assert (
+        validate_sso_config(SSOProviderType.OIDC, dict(_OIDC_CONFIG))["legacy_callback"]
+        is False
+    )
+
+
+def test_validate_config_require_verified_email_is_oidc_only() -> None:
+    from onyx.db.sso_provider import validate_sso_config
+
+    oidc = validate_sso_config(
+        SSOProviderType.OIDC, {**_OIDC_CONFIG, "require_verified_email": True}
+    )
+    assert oidc["require_verified_email"] is True
+    # Omitting the flag stays valid and defaults off.
+    assert (
+        validate_sso_config(SSOProviderType.OIDC, dict(_OIDC_CONFIG))[
+            "require_verified_email"
+        ]
+        is False
+    )
+    # The flag only parameterizes the OIDC client, and the Google config
+    # model forbids unknown keys.
+    with pytest.raises(ValueError):
+        validate_sso_config(
+            SSOProviderType.GOOGLE_OAUTH,
+            {**_GOOGLE_CONFIG, "require_verified_email": True},
+        )
+
+
+def test_build_client_passes_require_verified_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_openid(
+        _client_id: str,
+        _client_secret: str,
+        _config_url: str,
+        *,
+        require_verified_email: bool = False,
+        **_kwargs: Any,
+    ) -> Any:
+        return SimpleNamespace(require_verified_email=require_verified_email)
+
+    monkeypatch.setattr(oidc_multi, "VerifiedEmailOpenID", _fake_openid)
+    client = cast(
+        Any,
+        oidc_multi._build_client(
+            _provider(name="entra"),
+            {**_OIDC_CONFIG, "require_verified_email": True},
+        ),
+    )
+    assert client.require_verified_email is True
+
+
+def test_validate_config_rejects_legacy_callback_for_saml() -> None:
+    from onyx.db.sso_provider import validate_sso_config
+
+    with pytest.raises(ValueError):
+        validate_sso_config(
+            SSOProviderType.SAML,
+            {
+                "idp_entity_id": "e",
+                "idp_sso_url": "https://idp/sso",
+                "idp_x509_cert": "cert",
+                "sp_entity_id": "sp",
+                "legacy_callback": True,
+            },
+        )
+
+
+def test_login_callback_uri_saml_is_fixed_acs() -> None:
+    from onyx.db.sso_provider import sso_login_callback_uri
+
+    provider = _provider(name="corp-saml", provider_type=SSOProviderType.SAML)
+    uri = sso_login_callback_uri(provider, {}, "https://onyx.example.com")
+    assert uri == "https://onyx.example.com/auth/saml/callback"
+
+
+def test_fixed_callback_rejects_missing_state() -> None:
+    import asyncio
+
+    request = cast(Any, SimpleNamespace(cookies={}))
+    with pytest.raises(OnyxError):
+        asyncio.run(
+            oidc_multi.oidc_login_callback(
+                request=request,
+                code="code",
+                state=None,
+                error=None,
+                strategy=cast(Any, None),
+                user_manager=cast(Any, None),
+            )
+        )
+
+
+def test_fixed_callback_rejects_state_without_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(oidc_multi, "USER_AUTH_SECRET", _TEST_SECRET)
+    csrf = generate_csrf_token()
+    state = generate_state_token({"next_url": "/", CSRF_TOKEN_KEY: csrf}, _TEST_SECRET)
+    request = cast(
+        Any,
+        SimpleNamespace(
+            cookies={CSRF_TOKEN_COOKIE_NAME: csrf}, state=SimpleNamespace()
+        ),
+    )
+    with pytest.raises(OnyxError):
+        asyncio.run(
+            oidc_multi.oidc_login_callback(
+                request=request,
+                code="code",
+                state=state,
+                error=None,
+                strategy=cast(Any, None),
+                user_manager=cast(Any, None),
+            )
+        )
+
+
+def test_validate_config_pkce_and_scopes_on_oauth_types() -> None:
+    from onyx.db.sso_provider import validate_sso_config
+
+    oidc = validate_sso_config(
+        SSOProviderType.OIDC,
+        {**_OIDC_CONFIG, "pkce_enabled": True, "scopes": ["openid", "email"]},
+    )
+    assert oidc["pkce_enabled"] is True
+    assert oidc["scopes"] == ["openid", "email"]
+    google = validate_sso_config(
+        SSOProviderType.GOOGLE_OAUTH,
+        {**_GOOGLE_CONFIG, "pkce_enabled": True, "scopes": ["openid"]},
+    )
+    assert google["pkce_enabled"] is True
+    # SAML has no OAuth flow, so the fields are invalid there.
+    with pytest.raises(ValueError):
+        validate_sso_config(
+            SSOProviderType.SAML,
+            {
+                "idp_entity_id": "e",
+                "idp_sso_url": "https://idp/sso",
+                "idp_x509_cert": "cert",
+                "sp_entity_id": "sp",
+                "pkce_enabled": True,
+            },
+        )
+
+
+def test_pkce_row_true_sufficient_env_can_force_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(oidc_multi, "OIDC_PKCE_ENABLED", False)
+    assert oidc_multi._pkce_enabled({"pkce_enabled": True}) is True
+    assert oidc_multi._pkce_enabled({"pkce_enabled": False}) is False
+    assert oidc_multi._pkce_enabled({}) is False
+    # The deployment-wide env flag still forces PKCE on while it exists.
+    monkeypatch.setattr(oidc_multi, "OIDC_PKCE_ENABLED", True)
+    assert oidc_multi._pkce_enabled({"pkce_enabled": False}) is True
+
+
+def test_build_client_scopes_row_over_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def _fake_openid(
+        _client_id: str,
+        _client_secret: str,
+        _config_url: str,
+        *,
+        base_scopes: list[str],
+        **_kwargs: Any,
+    ) -> Any:
+        captured["scopes"] = base_scopes
+        return SimpleNamespace(base_scopes=base_scopes)
+
+    monkeypatch.setattr(oidc_multi, "VerifiedEmailOpenID", _fake_openid)
+    monkeypatch.setattr(oidc_multi, "OIDC_SCOPE_OVERRIDE", ["env-scope"])
+
+    # Row scopes win over the env override.
+    oidc_multi._build_client(
+        _provider(), {**_OIDC_CONFIG, "scopes": ["openid", "profile"]}
+    )
+    assert captured["scopes"] == ["openid", "profile", "offline_access"]
+
+    # Empty row scopes fall back to the env override.
+    oidc_multi._build_client(_provider(), {**_OIDC_CONFIG, "scopes": []})
+    assert captured["scopes"] == ["env-scope", "offline_access"]
+
+
+def test_build_client_google_scopes_row_over_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(oidc_multi, "GOOGLE_OAUTH_SCOPE_OVERRIDE", ["env-scope"])
+    provider = _provider(name="google", provider_type=SSOProviderType.GOOGLE_OAUTH)
+
+    client = oidc_multi._build_client(
+        provider, {**_GOOGLE_CONFIG, "scopes": ["openid", "email"]}
+    )
+    assert client.base_scopes == ["openid", "email"]
+
+    client = oidc_multi._build_client(provider, {**_GOOGLE_CONFIG, "scopes": []})
+    assert client.base_scopes == ["env-scope"]
+
+
+def test_state_pins_pkce_mode() -> None:
+    # The callback must honor the mode the authorize leg minted, not the
+    # row's current setting, so mid-flow provider edits cannot break logins.
+    csrf = generate_csrf_token()
+    state = generate_state_token(
+        {
+            "next_url": "/",
+            "provider_name": "okta",
+            "pkce": True,
+            CSRF_TOKEN_KEY: csrf,
+        },
+        _TEST_SECRET,
+    )
+    request = cast(
+        Any,
+        SimpleNamespace(
+            cookies={CSRF_TOKEN_COOKIE_NAME: csrf}, state=SimpleNamespace()
+        ),
+    )
+    data = decode_and_validate_oauth_state(
+        request=request,
+        state_value=state,
+        state_secret=_TEST_SECRET,
+        expected_provider_name="okta",
+    )
+    assert data["pkce"] is True
+
+
+class _StubLoginClient:
+    name = "oidc-provider"
+
+    async def get_id_email(self, _access_token: str) -> tuple[str, str]:
+        return ("subject-1", "admin@example.com")
+
+
+@pytest.mark.asyncio
+async def test_provider_login_runs_the_default_password_lockdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = SimpleNamespace(is_active=True)
+    user_manager = SimpleNamespace(
+        oauth_callback=AsyncMock(return_value=user), on_after_login=AsyncMock()
+    )
+    backend = SimpleNamespace(login=AsyncMock(return_value=Response()))
+    lockdown = AsyncMock()
+    monkeypatch.setattr(users, "apply_default_password_lockdown_on_sso_login", lockdown)
+    monkeypatch.setattr(users, "capture_oauth_login_claims", AsyncMock())
+    monkeypatch.setattr(
+        users, "fetch_ee_implementation_or_noop", lambda *_a: lambda *_b: "tenant_1"
+    )
+
+    await users.complete_login_flow(
+        oauth_client=cast(Any, _StubLoginClient()),
+        token=cast(Any, {"access_token": "token"}),
+        state_data={},
+        request=cast(Any, SimpleNamespace(state=SimpleNamespace())),
+        user_manager=cast(Any, user_manager),
+        backend=cast(Any, backend),
+        strategy=cast(Any, object()),
+        associate_by_email=True,
+        is_verified_by_default=True,
+        sso_provider_id=1,
+    )
+
+    lockdown.assert_awaited_once_with(user)

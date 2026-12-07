@@ -34,7 +34,9 @@ func NewDesktopCommand() *cobra.Command {
 			return desktopScriptNames(), cobra.ShellCompDirectiveNoFileComp
 		},
 		Run: func(cmd *cobra.Command, args []string) {
-			runDesktopScript(args)
+			if err := runDesktopScript(args); err != nil {
+				log.Fatal(err)
+			}
 		},
 	}
 	cmd.Flags().SetInterspersed(false)
@@ -42,10 +44,31 @@ func NewDesktopCommand() *cobra.Command {
 	return cmd
 }
 
-func runDesktopScript(args []string) {
+func runDesktopScript(args []string) error {
 	desktopDir, err := desktopDir()
 	if err != nil {
-		log.Fatalf("Failed to find desktop directory: %v", err)
+		return fatalErrorf("Failed to find desktop directory: %v", err)
+	}
+
+	// desktop/ has its own bun.lock, and its Vite build reads Opal and React
+	// from web/, so both get their dependencies before the script runs.
+	root, err := paths.GitRoot()
+	if err != nil {
+		return fatalErrorf("Failed to find repo root: %v", err)
+	}
+	for _, dir := range []string{filepath.Join(root, "web"), desktopDir} {
+		if needsInstall, reason := nodeModulesNeedsInstall(dir); needsInstall {
+			log.Infof("%s: %s, running bun install --frozen-lockfile...", filepath.Base(dir), reason)
+			installCmd := exec.Command("bun", "install", "--frozen-lockfile")
+			installCmd.Dir = dir
+			installCmd.Stdout = os.Stdout
+			installCmd.Stderr = os.Stderr
+			installCmd.Stdin = os.Stdin
+			if err := installCmd.Run(); err != nil {
+				return fatalErrorf("Failed to run bun install: %v", err)
+			}
+			writeLockStamp(dir)
+		}
 	}
 
 	scriptName := args[0]
@@ -77,8 +100,9 @@ func runDesktopScript(args []string) {
 				os.Exit(code)
 			}
 		}
-		log.Fatalf("Failed to run npm: %v", err)
+		return fatalErrorf("Failed to run npm: %v", err)
 	}
+	return nil
 }
 
 func desktopScriptNames() []string {
@@ -101,7 +125,7 @@ func desktopHelpDescription() string {
 Examples:
   ods desktop dev
   ods desktop build
-  ods desktop build:dmg`
+  ods desktop typecheck`
 
 	scripts := desktopScriptNames()
 	if len(scripts) == 0 {

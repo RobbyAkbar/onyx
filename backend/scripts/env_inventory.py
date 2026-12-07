@@ -40,9 +40,7 @@ import json
 import re
 import sys
 from collections import defaultdict
-from dataclasses import asdict
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 # --- repo layout --------------------------------------------------------------
@@ -71,7 +69,12 @@ CONFIG_DIR_MARKERS = ("/configs/", "/shared_configs/")
 # Custom helper functions whose FIRST string arg is an env var name and whose
 # SECOND arg is the default. Extend this as new helpers are introduced.
 ENV_HELPER_FUNCS = {
+    "_int_env": "int",
     "_non_negative_int_env": "int",
+    "lock_timeout_from_env": "int",
+    "_fc_env_int": "int",
+    "_fc_env_float": "float",
+    "_int_env_or_default": "int",
 }
 
 # Deployment files to cross-reference.

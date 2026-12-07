@@ -1,11 +1,12 @@
 from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from onyx.connectors.airtable.airtable_connector import AirtableConnector
-from onyx.connectors.airtable.airtable_connector import parse_airtable_url
+from onyx.connectors.airtable.airtable_connector import (
+    AirtableConnector,
+    parse_airtable_url,
+)
 from onyx.connectors.exceptions import ConnectorValidationError
 from onyx.connectors.models import Document
 
@@ -178,9 +179,7 @@ SAMPLE_BASES = [
 def _collect_docs(connector: AirtableConnector) -> list[Document]:
     docs: list[Document] = []
     for batch in connector.load_from_state():
-        for item in batch:
-            if isinstance(item, Document):
-                docs.append(item)
+        docs.extend(item for item in batch if isinstance(item, Document))
     return docs
 
 

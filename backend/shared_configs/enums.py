@@ -8,6 +8,8 @@ class EmbeddingProvider(str, Enum):
     GOOGLE = "google"
     LITELLM = "litellm"
     AZURE = "azure"
+    BIFROST = "bifrost"
+    OPENAI_COMPATIBLE = "openai_compatible"
 
 
 class RerankerProvider(str, Enum):
@@ -28,6 +30,8 @@ class WebSearchProviderType(str, Enum):
     SEARXNG = "searxng"
     BRAVE = "brave"
     TAVILY = "tavily"
+    FIRECRAWL = "firecrawl"
+    PARALLEL = "parallel"
 
 
 class WebContentProviderType(str, Enum):
@@ -40,3 +44,15 @@ class WebContentProviderType(str, Enum):
 class TracingProviderType(str, Enum):
     BRAINTRUST = "braintrust"
     LANGFUSE = "langfuse"
+
+
+class UsageCredentialType(str, Enum):
+    """CRAFT_PAT marks usage from the retired Craft sandbox tokens. Stored
+    usage rows keep it; new requests never get it."""
+
+    SESSION = "session"
+    JWT = "jwt"
+    PAT = "pat"
+    CRAFT_PAT = "craft_pat"
+    OAUTH_PROVIDER = "oauth_provider"
+    API_KEY = "api_key"

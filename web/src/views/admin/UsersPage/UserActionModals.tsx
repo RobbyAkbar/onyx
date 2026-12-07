@@ -1,18 +1,47 @@
 "use client";
 
-import { useState } from "react";
-import { Button } from "@opal/components";
-import { SvgUserPlus, SvgUserX, SvgXCircle, SvgKey } from "@opal/icons";
-import ConfirmationModalLayout from "@/refresh-components/layouts/ConfirmationModalLayout";
-import Text from "@/refresh-components/texts/Text";
-import { toast } from "@/hooks/useToast";
+import { useEffect, useState, type ReactNode } from "react";
+import { useTranslations } from "next-intl";
+import { useSettings } from "@/lib/settings/hooks";
+import {
+  Button,
+  CopyButton,
+  InputTypeIn,
+  MessageCard,
+  Text,
+} from "@opal/components";
+import { IconLoader } from "@opal/loaders";
+import { richNodes } from "@opal/utils";
+import {
+  SvgArrowUpRight,
+  SvgUserPlus,
+  SvgUserX,
+  SvgXCircle,
+  SvgKey,
+} from "@opal/icons";
+import { ConfirmationModalLayout, Section } from "@opal/layouts";
+import { toast } from "@opal/layouts";
+import { useNavigation } from "@opal/navigation";
+import { errorHandlingFetcher, FetchError } from "@/lib/fetcher";
+import useSWR from "swr";
+import { SWR_KEYS } from "@/lib/swr-keys";
+import { AccountType } from "@/lib/types";
+import {
+  TransferOwnershipView,
+  type TransferOwnershipTarget,
+} from "@/sections/modals/TransferOwnershipView";
 import {
   deactivateUser,
   activateUser,
   deleteUser,
   cancelInvite,
   resetPassword,
-} from "./svc";
+  transferPrivatePlugins,
+} from "@/views/admin/UsersPage/svc";
+import type {
+  FullUserSnapshot,
+  PrivatePlugin,
+} from "@/views/admin/UsersPage/types";
 
 // ---------------------------------------------------------------------------
 // Shared helper
@@ -21,8 +50,11 @@ import {
 async function runAction(
   action: () => Promise<void>,
   successMessage: string,
+  errorMessage: string,
   onDone: () => void,
-  setIsSubmitting: (v: boolean) => void
+  setIsSubmitting: (v: boolean) => void,
+  /** Shows a custom toast for `err` and returns true, or returns false. */
+  showErrorToast?: (err: unknown) => boolean
 ) {
   setIsSubmitting(true);
   try {
@@ -30,10 +62,21 @@ async function runAction(
     onDone();
     toast.success(successMessage);
   } catch (err) {
-    toast.error(err instanceof Error ? err.message : "An error occurred");
+    if (!showErrorToast?.(err)) {
+      toast.error(err instanceof Error ? err.message : errorMessage);
+    }
   } finally {
     setIsSubmitting(false);
   }
+}
+
+/** Renders the email inside a confirmation sentence with emphasis. */
+function emailTag(chunks: ReactNode) {
+  return (
+    <Text as="span" color="text-05">
+      {richNodes(chunks)}
+    </Text>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -51,6 +94,8 @@ export function CancelInviteModal({
   onClose,
   onMutate,
 }: CancelInviteModalProps) {
+  const t = useTranslations("admin.users");
+  const { appName } = useSettings();
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   return (
@@ -58,7 +103,7 @@ export function CancelInviteModal({
       icon={(props) => (
         <SvgUserX {...props} className="text-action-danger-05" />
       )}
-      title="Cancel Invite"
+      title={t("cancelInviteModal.title")}
       onClose={isSubmitting ? undefined : onClose}
       submit={
         <Button
@@ -67,7 +112,8 @@ export function CancelInviteModal({
           onClick={() =>
             runAction(
               () => cancelInvite(email),
-              "Invite cancelled",
+              t("cancelInviteModal.toasts.success"),
+              t("modals.toasts.error"),
               () => {
                 onMutate();
                 onClose();
@@ -76,15 +122,18 @@ export function CancelInviteModal({
             )
           }
         >
-          Cancel Invite
+          {t("cancelInviteModal.submit.label")}
         </Button>
       }
     >
-      <Text as="p" text03>
-        <Text as="span" text05>
-          {email}
-        </Text>{" "}
-        will no longer be able to join Onyx with this invite.
+      <Text as="p" color="text-03">
+        {richNodes(
+          t.rich("cancelInviteModal.description", {
+            email,
+            strong: emailTag,
+            appName,
+          })
+        )}
       </Text>
     </ConfirmationModalLayout>
   );
@@ -105,6 +154,8 @@ export function DeactivateUserModal({
   onClose,
   onMutate,
 }: DeactivateUserModalProps) {
+  const t = useTranslations("admin.users");
+  const { appName } = useSettings();
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   return (
@@ -112,7 +163,7 @@ export function DeactivateUserModal({
       icon={(props) => (
         <SvgUserX {...props} className="text-action-danger-05" />
       )}
-      title="Deactivate User"
+      title={t("deactivateModal.title")}
       onClose={isSubmitting ? undefined : onClose}
       submit={
         <Button
@@ -121,7 +172,8 @@ export function DeactivateUserModal({
           onClick={() =>
             runAction(
               () => deactivateUser(email),
-              "User deactivated",
+              t("deactivateModal.toasts.success"),
+              t("modals.toasts.error"),
               () => {
                 onMutate();
                 onClose();
@@ -130,17 +182,18 @@ export function DeactivateUserModal({
             )
           }
         >
-          Deactivate
+          {t("deactivateModal.submit.label")}
         </Button>
       }
     >
-      <Text as="p" text03>
-        <Text as="span" text05>
-          {email}
-        </Text>{" "}
-        will immediately lose access to Onyx. Their sessions and agents will be
-        preserved. Their license seat will be freed. You can reactivate this
-        account later.
+      <Text as="p" color="text-03">
+        {richNodes(
+          t.rich("deactivateModal.description", {
+            email,
+            strong: emailTag,
+            appName,
+          })
+        )}
       </Text>
     </ConfirmationModalLayout>
   );
@@ -161,12 +214,14 @@ export function ActivateUserModal({
   onClose,
   onMutate,
 }: ActivateUserModalProps) {
+  const t = useTranslations("admin.users");
+  const { appName } = useSettings();
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   return (
     <ConfirmationModalLayout
       icon={SvgUserPlus}
-      title="Activate User"
+      title={t("activateModal.title")}
       onClose={isSubmitting ? undefined : onClose}
       submit={
         <Button
@@ -174,7 +229,8 @@ export function ActivateUserModal({
           onClick={() =>
             runAction(
               () => activateUser(email),
-              "User activated",
+              t("activateModal.toasts.success"),
+              t("modals.toasts.error"),
               () => {
                 onMutate();
                 onClose();
@@ -183,15 +239,18 @@ export function ActivateUserModal({
             )
           }
         >
-          Activate
+          {t("activateModal.submit.label")}
         </Button>
       }
     >
-      <Text as="p" text03>
-        <Text as="span" text05>
-          {email}
-        </Text>{" "}
-        will regain access to Onyx.
+      <Text as="p" color="text-03">
+        {richNodes(
+          t.rich("activateModal.description", {
+            email,
+            strong: emailTag,
+            appName,
+          })
+        )}
       </Text>
     </ConfirmationModalLayout>
   );
@@ -201,10 +260,42 @@ export function ActivateUserModal({
 // Delete User Modal
 // ---------------------------------------------------------------------------
 
+const PRIVATE_SKILLS_TOAST_ID = "delete-user-private-skills";
+
+/**
+ * Closes the private-skills conflict toast when the Users page unmounts, so
+ * the toast leaves together with the page and not over it.
+ */
+export function useClosePrivateSkillsToastOnLeave() {
+  useEffect(() => () => toast.dismiss(PRIVATE_SKILLS_TOAST_ID), []);
+}
+
 interface DeleteUserModalProps {
   email: string;
   onClose: () => void;
   onMutate: () => void;
+}
+
+function isPrivatePlugin(value: unknown): value is PrivatePlugin {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "id" in value &&
+    typeof value.id === "string" &&
+    "name" in value &&
+    typeof value.name === "string"
+  );
+}
+
+/** The private plugins that refused the delete, or null for another error. */
+function privatePluginsFrom(err: unknown): PrivatePlugin[] | null {
+  if (!(err instanceof FetchError) || err.info?.error_code !== "CONFLICT") {
+    return null;
+  }
+  const info: object = err.info;
+  const plugins = "private_plugins" in info ? info.private_plugins : null;
+  if (!Array.isArray(plugins) || plugins.length === 0) return null;
+  return plugins.filter(isPrivatePlugin);
 }
 
 export function DeleteUserModal({
@@ -212,14 +303,152 @@ export function DeleteUserModal({
   onClose,
   onMutate,
 }: DeleteUserModalProps) {
+  const t = useTranslations("admin.users");
+  const { appName } = useSettings();
+  const navigation = useNavigation();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [privatePlugins, setPrivatePlugins] = useState<PrivatePlugin[] | null>(
+    null
+  );
+  const [transferTarget, setTransferTarget] =
+    useState<TransferOwnershipTarget>(null);
+  const owners = useSWR<FullUserSnapshot[]>(
+    privatePlugins ? SWR_KEYS.acceptedUsers : null,
+    errorHandlingFetcher
+  );
+  // The server accepts only an active standard user as the new owner.
+  const candidates = (owners.data ?? []).filter(
+    (user) =>
+      user.email !== email &&
+      user.is_active &&
+      user.account_type === AccountType.STANDARD
+  );
+
+  function showPrivateSkillsToast(err: unknown): boolean {
+    const plugins = privatePluginsFrom(err);
+    if (plugins) {
+      setPrivatePlugins(plugins);
+      return true;
+    }
+    if (!(err instanceof FetchError) || err.info?.error_code !== "CONFLICT") {
+      return false;
+    }
+    toast.error(t("deleteModal.toasts.blockedBySkills"), {
+      id: PRIVATE_SKILLS_TOAST_ID,
+      description: err.message,
+      duration: Infinity,
+      action: {
+        icon: SvgArrowUpRight,
+        label: t("deleteModal.toasts.openSkills"),
+        onClick: () => navigation.go("/admin/skills"),
+      },
+    });
+    return true;
+  }
+
+  function onDeleted() {
+    toast.dismiss(PRIVATE_SKILLS_TOAST_ID);
+    onMutate();
+    onClose();
+  }
+
+  async function transferAllThenDelete(newOwner: string) {
+    const result = await transferPrivatePlugins(email, newOwner);
+    // The transfer is committed, so report the renames even if the delete fails.
+    if (result.renames.length > 0) {
+      toast.info(t("deleteModal.toasts.renamed"), {
+        description: result.renames
+          .map((rename) => `${rename.old_name} → ${rename.new_name}`)
+          .join(", "),
+      });
+    }
+    await deleteUser(email);
+  }
+
+  if (privatePlugins) {
+    const newOwner = transferTarget?.type === "user" ? transferTarget : null;
+    return (
+      <ConfirmationModalLayout
+        icon={(props) => (
+          <SvgUserX {...props} className="text-action-danger-05" />
+        )}
+        title={t("deleteModal.title")}
+        onClose={isSubmitting ? undefined : onClose}
+        submit={
+          <Button
+            disabled={isSubmitting || !newOwner}
+            variant="danger"
+            onClick={() => {
+              if (!newOwner) return;
+              runAction(
+                () =>
+                  transferAllThenDelete(newOwner.value.replace("user-", "")),
+                t("deleteModal.toasts.success"),
+                t("modals.toasts.error"),
+                onDeleted,
+                setIsSubmitting
+              );
+            }}
+          >
+            {t("deleteModal.transfer.submit.label")}
+          </Button>
+        }
+      >
+        <Section gap={3} height="auto" alignItems="stretch">
+          <Text as="p" color="text-03">
+            {richNodes(
+              t.rich("deleteModal.transfer.description", {
+                email,
+                count: privatePlugins.length,
+                strong: emailTag,
+              })
+            )}
+          </Text>
+          <Section gap={0.5} height="auto" alignItems="start">
+            {privatePlugins.map((plugin) => (
+              <Text key={plugin.id} font="main-ui-body" color="text-04">
+                {plugin.name}
+              </Text>
+            ))}
+          </Section>
+          {owners.isLoading ? (
+            <IconLoader />
+          ) : owners.error ? (
+            <Section alignItems="start" gap={2} height="auto">
+              <MessageCard
+                variant="error"
+                title={t("deleteModal.transfer.ownersLoadFailed")}
+              />
+              <Button
+                prominence="secondary"
+                onClick={() => void owners.mutate()}
+              >
+                {t("deleteModal.transfer.retry")}
+              </Button>
+            </Section>
+          ) : (
+            <TransferOwnershipView
+              agent={null}
+              groups={[]}
+              onSelectedTargetChange={setTransferTarget}
+              selectedTarget={transferTarget}
+              users={candidates.map((user) => ({
+                id: user.id,
+                email: user.email,
+              }))}
+            />
+          )}
+        </Section>
+      </ConfirmationModalLayout>
+    );
+  }
 
   return (
     <ConfirmationModalLayout
       icon={(props) => (
         <SvgUserX {...props} className="text-action-danger-05" />
       )}
-      title="Delete User"
+      title={t("deleteModal.title")}
       onClose={isSubmitting ? undefined : onClose}
       submit={
         <Button
@@ -228,25 +457,26 @@ export function DeleteUserModal({
           onClick={() =>
             runAction(
               () => deleteUser(email),
-              "User deleted",
-              () => {
-                onMutate();
-                onClose();
-              },
-              setIsSubmitting
+              t("deleteModal.toasts.success"),
+              t("modals.toasts.error"),
+              onDeleted,
+              setIsSubmitting,
+              showPrivateSkillsToast
             )
           }
         >
-          Delete
+          {t("deleteModal.submit.label")}
         </Button>
       }
     >
-      <Text as="p" text03>
-        <Text as="span" text05>
-          {email}
-        </Text>{" "}
-        will be permanently removed from Onyx. All of their session history will
-        be deleted. Deletion cannot be undone.
+      <Text as="p" color="text-03">
+        {richNodes(
+          t.rich("deleteModal.description", {
+            email,
+            strong: emailTag,
+            appName,
+          })
+        )}
       </Text>
     </ConfirmationModalLayout>
   );
@@ -265,22 +495,28 @@ export function ResetPasswordModal({
   email,
   onClose,
 }: ResetPasswordModalProps) {
+  const t = useTranslations("admin.users");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [newPassword, setNewPassword] = useState<string | null>(null);
 
-  const handleClose = () => {
-    onClose();
-    setNewPassword(null);
-  };
+  // Closing keeps `newPassword`, so the card fades out showing it; the modal
+  // unmounts after its exit, so the next open starts fresh.
 
   return (
     <ConfirmationModalLayout
       icon={SvgKey}
-      title={newPassword ? "Password Reset" : "Reset Password"}
-      onClose={isSubmitting ? undefined : handleClose}
+      title={
+        newPassword
+          ? t("resetPasswordModal.successTitle")
+          : t("resetPasswordModal.title")
+      }
+      onClose={isSubmitting ? undefined : onClose}
+      hideCancel={!!newPassword}
       submit={
         newPassword ? (
-          <Button onClick={handleClose}>Done</Button>
+          <Button onClick={onClose}>
+            {t("resetPasswordModal.doneButton.label")}
+          </Button>
         ) : (
           <Button
             disabled={isSubmitting}
@@ -294,39 +530,49 @@ export function ResetPasswordModal({
                 toast.error(
                   err instanceof Error
                     ? err.message
-                    : "Failed to reset password"
+                    : t("resetPasswordModal.toasts.error")
                 );
               } finally {
                 setIsSubmitting(false);
               }
             }}
           >
-            Reset Password
+            {t("resetPasswordModal.submit.label")}
           </Button>
         )
       }
     >
       {newPassword ? (
         <div className="flex flex-col gap-2">
-          <Text as="p" text03>
-            The password for{" "}
-            <Text as="span" text05>
-              {email}
-            </Text>{" "}
-            has been reset. Copy the new password below — it will not be shown
-            again.
+          <Text as="p" color="text-03">
+            {richNodes(
+              t.rich("resetPasswordModal.successDescription", {
+                email,
+                strong: emailTag,
+              })
+            )}
           </Text>
-          <code className="rounded-xs bg-background-neutral-02 px-3 py-2 text-sm select-all">
-            {newPassword}
-          </code>
+          <div className="font-main-ui-mono relative">
+            <InputTypeIn value={newPassword} variant="readOnly" />
+            {/* The field has no right slot, so the button sits over it. */}
+            <div className="absolute inset-y-0 end-1 flex items-center">
+              <CopyButton
+                size="sm"
+                getCopyText={() => newPassword}
+                tooltip={t("resetPasswordModal.copyButton.label")}
+                aria-label={t("resetPasswordModal.copyButton.label")}
+              />
+            </div>
+          </div>
         </div>
       ) : (
-        <Text as="p" text03>
-          This will generate a new random password for{" "}
-          <Text as="span" text05>
-            {email}
-          </Text>
-          . Their current password will stop working immediately.
+        <Text as="p" color="text-03">
+          {richNodes(
+            t.rich("resetPasswordModal.description", {
+              email,
+              strong: emailTag,
+            })
+          )}
         </Text>
       )}
     </ConfirmationModalLayout>

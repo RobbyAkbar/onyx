@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from onyx.db.enums import SSOProviderType
 from onyx.db.models import SSOProvider
+from onyx.db.sso_provider import mask_secret_config_values, sso_login_callback_uri
 
 
 class SSOProviderCreateRequest(BaseModel):
@@ -26,6 +27,34 @@ class SSOProviderEnabledRequest(BaseModel):
     enabled: bool
 
 
+class SSOLoginDomainStatus(BaseModel):
+    domain: str
+    verified: bool
+    # Whether the provider holding this domain is saved. Verification needs a
+    # saved claim, so the record shows first and verifying unlocks on save.
+    claimed: bool = False
+    # The TXT record to publish to prove control. Unset once verified.
+    record_host: str | None = None
+    record_value: str | None = None
+
+
+class SSOLoginDomainsResponse(BaseModel):
+    domains: list[SSOLoginDomainStatus]
+
+
+class SSODomainVerifyRequest(BaseModel):
+    domain: str
+
+
+class SSODomainRecordsRequest(BaseModel):
+    domains: list[str]
+
+
+class SSOProviderHandoffResponse(BaseModel):
+    linked_users: int
+    renamed_users: int
+
+
 class SSOProviderResponse(BaseModel):
     id: int
     name: str
@@ -38,15 +67,16 @@ class SSOProviderResponse(BaseModel):
 
     @classmethod
     def from_model(cls, provider: SSOProvider, web_domain: str) -> SSOProviderResponse:
-        config = provider.config.get_value(apply_mask=True) if provider.config else {}
-
-        if provider.provider_type in (
-            SSOProviderType.GOOGLE_OAUTH,
-            SSOProviderType.OIDC,
-        ):
-            redirect_uri = f"{web_domain}/api/auth/oidc/{provider.name}/callback"
-        else:
-            redirect_uri = f"{web_domain}/api/auth/saml/{provider.name}/callback"
+        # Only secrets are masked, so the URI computed below matches what the
+        # flow sends.
+        config = (
+            mask_secret_config_values(
+                provider.provider_type, provider.config.get_value(apply_mask=False)
+            )
+            if provider.config
+            else {}
+        )
+        redirect_uri = sso_login_callback_uri(provider, config, web_domain)
 
         return cls(
             id=provider.id,

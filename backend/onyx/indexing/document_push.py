@@ -25,17 +25,16 @@ Push failures never fail the indexing batch: failures are logged and swallowed.
 
 from functools import lru_cache
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from onyx.configs.app_configs import DOCUMENT_PUSH_API_KEY
-from onyx.configs.app_configs import DOCUMENT_PUSH_ENDPOINT_URL
-from onyx.configs.app_configs import DOCUMENT_PUSH_TIMEOUT_SECONDS
-from onyx.utils.external_endpoint import ExternalEndpointConfig
-from onyx.utils.external_endpoint import post_json_to_endpoint
+from onyx.configs.app_configs import (
+    DOCUMENT_PUSH_API_KEY,
+    DOCUMENT_PUSH_ENDPOINT_URL,
+    DOCUMENT_PUSH_TIMEOUT_SECONDS,
+)
+from onyx.utils.external_endpoint import ExternalEndpointConfig, post_json_to_endpoint
 from onyx.utils.logger import setup_logger
-from onyx.utils.url import SSRFException
-from onyx.utils.url import validate_outbound_http_url
+from onyx.utils.url import OutboundSSRFParams, SSRFException, validate_outbound_http_url
 
 logger = setup_logger()
 
@@ -85,9 +84,14 @@ def get_document_push_config() -> ExternalEndpointConfig | None:
     """
     if not DOCUMENT_PUSH_ENDPOINT_URL:
         return None
+    ssrf_policy = OutboundSSRFParams(
+        allow_private_network=True,
+        block_loopback_and_link_local=False,
+        block_link_local_only=False,
+    )
     try:
         endpoint_url = validate_outbound_http_url(
-            DOCUMENT_PUSH_ENDPOINT_URL, allow_private_network=True
+            DOCUMENT_PUSH_ENDPOINT_URL, **ssrf_policy._asdict()
         )
     except (SSRFException, ValueError):
         logger.exception(
@@ -110,6 +114,7 @@ def get_document_push_config() -> ExternalEndpointConfig | None:
         endpoint_url=endpoint_url,
         api_key=DOCUMENT_PUSH_API_KEY,
         timeout_seconds=DOCUMENT_PUSH_TIMEOUT_SECONDS,
+        ssrf_policy=ssrf_policy,
     )
 
 

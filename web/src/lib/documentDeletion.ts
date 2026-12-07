@@ -1,10 +1,11 @@
-import { toast } from "@/hooks/useToast";
+import { toast } from "@opal/layouts";
+import { refreshPlaygroundCaps } from "@/lib/playground/hooks";
 import { DeletionAttemptSnapshot } from "./types";
 
 export async function scheduleDeletionJobForConnector(
   connectorId: number,
   credentialId: number
-) {
+): Promise<string | null> {
   // Will schedule a background job which will:
   // 1. Remove all documents indexed by the connector / credential pair
   // 2. Remove the connector (if this is the only pair using the connector)
@@ -37,6 +38,8 @@ export async function deleteCCPair(
     throw new Error(deletionScheduleError);
   }
   toast.success("Scheduled deletion of connector!");
+  // A pair being deleted no longer counts toward the playground's cap.
+  void refreshPlaygroundCaps();
   onCompletion?.();
 }
 

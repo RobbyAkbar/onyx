@@ -1,33 +1,24 @@
 "use client";
 
+import { useNavigation } from "@opal/navigation";
+import { parseErrorDetail } from "@/lib/fetcher";
+
+import { useBetaTag, usePlans, useTierAtLeast } from "@/lib/tiers/hooks";
+import { getSourceMetadata } from "@/lib/connectors/utils";
+import { useAdminRouteTitle } from "@/lib/adminNavLabels";
 import { markdown } from "@opal/utils";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { Formik, Form } from "formik";
-import useSWR, { mutate } from "swr";
+import { mutate } from "swr";
 import { SWR_KEYS } from "@/lib/swr-keys";
-import { errorHandlingFetcher } from "@/lib/fetcher";
-import { SettingsLayouts } from "@opal/layouts";
-import { Section } from "@/layouts/general-layouts";
-import SimpleCollapsible from "@/refresh-components/SimpleCollapsible";
+import { SettingsLayouts, toast, Section } from "@opal/layouts";
+import { Collapsible } from "@opal/components";
 import InputTextAreaField from "@/refresh-components/form/InputTextAreaField";
-import { InputTypeIn } from "@opal/components";
-import InputTextArea from "@/refresh-components/inputs/InputTextArea";
-import InputSelect from "@/refresh-components/inputs/InputSelect";
-import {
-  SvgAddLines,
-  SvgActions,
-  SvgExpand,
-  SvgFold,
-  SvgExternalLink,
-  SvgOrganization,
-  SvgRefreshCw,
-  SvgRevert,
-  SvgChevronDown,
-} from "@opal/icons";
+import { InputTextArea, InputTypeIn } from "@opal/components";
+import { SvgAddLines, SvgExternalLink, SvgRefreshCw } from "@opal/icons";
 import { ADMIN_ROUTES } from "@/lib/admin-routes";
 import {
-  Card as CardLayout,
   Content,
   ContentAction,
   InputHorizontal,
@@ -35,18 +26,15 @@ import {
 } from "@opal/layouts";
 import { useSettings } from "@/lib/settings/hooks";
 import useCCPairs from "@/hooks/useCCPairs";
-import { getSourceMetadata } from "@/lib/sources";
-import { QueryHistoryType, Settings, toSettings } from "@/lib/settings/types";
-import { toast } from "@/hooks/useToast";
-import { useAvailableTools } from "@/hooks/useAvailableTools";
+import type { Settings } from "@/lib/settings/types";
+import { LanguageSelect } from "@/lib/app/components";
+import { useAvailableTools } from "@/lib/tools/hooks";
 import {
   SEARCH_TOOL_ID,
   IMAGE_GENERATION_TOOL_ID,
   WEB_SEARCH_TOOL_ID,
-  PYTHON_TOOL_ID,
   OPEN_URL_TOOL_ID,
-  CODING_AGENT_TOOL_ID,
-} from "@/app/app/components/tools/constants";
+} from "@/lib/tools/constants";
 import {
   EmptyMessageCard,
   Button,
@@ -54,150 +42,15 @@ import {
   Text,
   Card,
   MessageCard,
-  Tooltip,
 } from "@opal/components";
-import Modal from "@/refresh-components/Modal";
-import GenericConfirmModal from "@/sections/modals/GenericConfirmModal";
-import { Switch } from "@opal/components";
-import { useMcpServersForAgentEditor } from "@/lib/agents/hooks";
-import useOpenApiTools from "@/hooks/useOpenApiTools";
-import { getActionIcon } from "@/lib/tools/mcpUtils";
+import { Modal } from "@opal/components";
+import { InputSwitch } from "@opal/components";
 import { Disabled, Hoverable } from "@opal/core";
-import useFilter from "@/hooks/useFilter";
-import { MCPServer } from "@/lib/tools/interfaces";
-import type { IconProps } from "@opal/types";
-import { useTierAtLeast } from "@/hooks/useTierAtLeast";
-import { Tier } from "@/lib/settings/types";
+import { Tier } from "@/lib/tiers/types";
+
+import { useDefaultAssistantConfiguration } from "@/lib/agents/hooks";
 
 const route = ADMIN_ROUTES.CHAT_PREFERENCES;
-
-interface DefaultAgentConfiguration {
-  tool_ids: number[];
-  system_prompt: string | null;
-  default_system_prompt: string;
-}
-
-interface MCPServerCardTool {
-  id: number;
-  icon: React.FunctionComponent<IconProps>;
-  name: string;
-  description: string;
-}
-
-interface MCPServerCardProps {
-  server: MCPServer;
-  tools: MCPServerCardTool[];
-  isToolEnabled: (toolDbId: number) => boolean;
-  onToggleTool: (toolDbId: number, enabled: boolean) => void;
-  onToggleTools: (toolDbIds: number[], enabled: boolean) => void;
-}
-
-function MCPServerCard({
-  server,
-  tools,
-  isToolEnabled,
-  onToggleTool,
-  onToggleTools,
-}: MCPServerCardProps) {
-  const [isFolded, setIsFolded] = useState(true);
-  const {
-    query,
-    setQuery,
-    filtered: filteredTools,
-  } = useFilter(tools, (tool) => `${tool.name} ${tool.description}`);
-
-  const allToolIds = tools.map((t) => t.id);
-  const serverEnabled = tools.some((t) => isToolEnabled(t.id));
-  const needsAuth = !server.is_authenticated;
-  const authTooltip = needsAuth
-    ? "Authenticate this MCP server before enabling its tools."
-    : undefined;
-
-  const expanded = !isFolded;
-  const hasContent = tools.length > 0 && filteredTools.length > 0;
-
-  return (
-    <Card
-      expandable
-      expanded={expanded}
-      border="solid"
-      rounding="lg"
-      padding="sm"
-      expandedContent={
-        hasContent ? (
-          <Section gap={0.5} padding={0.5}>
-            {filteredTools.map((tool) => (
-              <Card key={tool.id} border="solid" rounding="md">
-                <InputHorizontal
-                  icon={tool.icon}
-                  title={tool.name}
-                  description={tool.description}
-                  withLabel
-                >
-                  <Tooltip tooltip={authTooltip} side="top">
-                    <Switch
-                      checked={isToolEnabled(tool.id)}
-                      onCheckedChange={(checked) =>
-                        onToggleTool(tool.id, checked)
-                      }
-                      disabled={needsAuth}
-                    />
-                  </Tooltip>
-                </InputHorizontal>
-              </Card>
-            ))}
-          </Section>
-        ) : undefined
-      }
-    >
-      <CardLayout.Header
-        bottomChildren={
-          tools.length > 0 ? (
-            <Section flexDirection="row" gap={0.5}>
-              <InputTypeIn
-                placeholder="Search tools..."
-                variant="internal"
-                searchIcon
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              <Button
-                rightIcon={isFolded ? SvgExpand : SvgFold}
-                onClick={() => setIsFolded((prev) => !prev)}
-                prominence="internal"
-                size="lg"
-              >
-                {isFolded ? "Expand" : "Fold"}
-              </Button>
-            </Section>
-          ) : undefined
-        }
-      >
-        <div className="p-2">
-          <ContentAction
-            icon={getActionIcon(server.server_url, server.name)}
-            title={server.name}
-            description={server.description}
-            sizePreset="main-ui"
-            variant="section"
-            padding="fit"
-            rightChildren={
-              <Tooltip tooltip={authTooltip} side="top">
-                <Switch
-                  checked={serverEnabled}
-                  onCheckedChange={(checked) =>
-                    onToggleTools(allToolIds, checked)
-                  }
-                  disabled={needsAuth}
-                />
-              </Tooltip>
-            }
-          />
-        </div>
-      </CardLayout.Header>
-    </Card>
-  );
-}
 
 type FileLimitFieldName =
   | "user_file_max_upload_size_mb"
@@ -220,6 +73,7 @@ function NumericLimitField({
   maxValue,
   allowZero = false,
 }: NumericLimitFieldProps) {
+  const t = useTranslations("admin.chatPreferences");
   const [value, setValue] = useState(initialValueProp);
   const savedValue = useRef(initialValueProp);
   const restoringRef = useRef(false);
@@ -295,14 +149,18 @@ function NumericLimitField({
         pattern="[0-9]*"
         value={value}
         onChange={(e) => setValue(e.target.value)}
-        placeholder={allowZero ? "No limit" : `Default: ${defaultValue}`}
+        placeholder={
+          allowZero
+            ? t("fileLimits.noLimit.placeholder")
+            : t("fileLimits.default.placeholder", { value: defaultValue })
+        }
         variant={isOverMax ? "error" : undefined}
         rightChildren={
           (value || "") !== defaultValue ? (
             <Hoverable.Item group="numericLimit" variant="appear-on-hover">
               <Button
                 icon={SvgRefreshCw}
-                tooltip="Restore default"
+                tooltip={t("fileLimits.restoreDefault.tooltip")}
                 prominence="internal"
                 onClick={handleRestore}
               />
@@ -332,15 +190,20 @@ function FileSizeLimitFields({
   defaultTokenThresholdK,
   maxAllowedUploadSizeMb,
 }: FileSizeLimitFieldsProps) {
+  const t = useTranslations("admin.chatPreferences");
+
   return (
     <div className="flex gap-4 w-full items-start pt-2">
       <div className="flex-1">
         <InputVertical
-          title="File Size Limit"
-          suffix="(MB)"
+          title={t("fileLimits.size.title")}
+          suffix={t("fileLimits.size.suffix")}
           subDescription={
             maxAllowedUploadSizeMb
-              ? `Max: ${maxAllowedUploadSizeMb} MB`
+              ? t("fileLimits.size.maxDescription", {
+                  // String, not number, so ICU does not add digit grouping.
+                  max: String(maxAllowedUploadSizeMb),
+                })
               : undefined
           }
           withLabel
@@ -356,9 +219,9 @@ function FileSizeLimitFields({
       </div>
       <div className="flex-1">
         <InputVertical
-          title="File Token Limit"
+          title={t("fileLimits.tokens.title")}
           withLabel
-          suffix="(thousand tokens)"
+          suffix={t("fileLimits.tokens.suffix")}
         >
           <NumericLimitField
             name="file_token_count_threshold_k"
@@ -373,283 +236,16 @@ function FileSizeLimitFields({
   );
 }
 
-// Retention presets offered directly in the dropdown, matching the Figma
-// design. Any other (positive) value is surfaced via "Custom Retention". The
-// backend stores maximum_chat_retention_days as a free-form number of days, so
-// these are purely UI ("1 year" is just a label for 365).
-interface RetentionPreset {
-  days: number;
-  label: string;
-}
-const RETENTION_PRESETS: RetentionPreset[] = [
-  { days: 7, label: "7 days" },
-  { days: 30, label: "30 days" },
-  { days: 60, label: "60 days" },
-  { days: 90, label: "90 days" },
-  { days: 365, label: "1 year" },
-];
-// FE-only guard: the backend imposes no upper bound, so cap absurd input.
-const MAX_RETENTION_DAYS = 36500; // ~100 years
-const CUSTOM_RETENTION_VALUE = "custom";
-const FOREVER_RETENTION_VALUE = "forever";
-
-// Pure predicate — lives at module scope so it can be referenced inside
-// useEffect without an exhaustive-deps suppression.
-const valueIsCustomRetention = (v: number | null): v is number =>
-  v !== null && !RETENTION_PRESETS.some((preset) => preset.days === v);
-
-// True only when the string is one or more digits within the allowed range.
-// parseInt alone would silently accept "1.5" → 1 or "7abc" → 7, so guard with
-// a digits-only check before persisting.
-const isValidCustomRetention = (raw: string): boolean =>
-  /^\d+$/.test(raw) &&
-  parseInt(raw, 10) > 0 &&
-  parseInt(raw, 10) <= MAX_RETENTION_DAYS;
-
-// A "reduction" shortens the retention window, making more chats eligible for
-// permanent deletion — so it warrants a confirmation. null = Forever (∞).
-const isRetentionReduction = (
-  current: number | null,
-  next: number | null
-): boolean => {
-  if (next === null) return false; // Forever is never a reduction
-  if (current === null) return true; // Forever → finite shortens retention
-  return next < current;
-};
-
-interface RetentionFieldProps {
-  value: number | null;
-  disabled: boolean;
-  onSave: (value: number | null) => void;
-}
-
-// Chat-retention control: a preset dropdown where "Custom Retention" converts
-// the dropdown in place into a numeric "days" input (with revert + reopen
-// affordances). The persisted shape (number | null) is unchanged, so any
-// existing value — preset or not — round-trips correctly.
-function RetentionField({ value, disabled, onSave }: RetentionFieldProps) {
-  const [showCustom, setShowCustom] = useState(valueIsCustomRetention(value));
-  const [customDays, setCustomDays] = useState(
-    valueIsCustomRetention(value) ? String(value) : ""
-  );
-  // Controlled so the "More" chevron can reopen the presets from custom mode.
-  const [selectOpen, setSelectOpen] = useState(false);
-  // A pending reduction awaiting confirmation (always a positive number; null
-  // means nothing is pending).
-  const [pendingValue, setPendingValue] = useState<number | null>(null);
-
-  const customInputRef = useRef<HTMLInputElement>(null);
-  const focusCustomOnShowRef = useRef(false);
-  // Set when a preset is chosen from the dropdown, so closing the dropdown
-  // doesn't bounce a still-custom value back into the input (see onOpenChange).
-  const pickedPresetRef = useRef(false);
-
-  const syncToValue = (v: number | null) => {
-    setShowCustom(valueIsCustomRetention(v));
-    setCustomDays(valueIsCustomRetention(v) ? String(v) : "");
-  };
-
-  // Re-sync when the stored value changes externally (e.g. another admin),
-  // but only when our local state matches the last value we persisted.
-  const lastSavedRef = useRef(value);
-  useEffect(() => {
-    if (value === lastSavedRef.current) return;
-    lastSavedRef.current = value;
-    syncToValue(value);
-  }, [value]);
-
-  // Focus the custom input only when the user explicitly picks "Custom
-  // Retention" (never on initial mount for an already-custom value).
-  useEffect(() => {
-    if (showCustom && focusCustomOnShowRef.current) {
-      customInputRef.current?.focus();
-      focusCustomOnShowRef.current = false;
-    }
-  }, [showCustom]);
-
-  // Only read while in select mode. A stored custom value (transiently visible
-  // here after "More") maps to no item, so the trigger shows the placeholder
-  // until the user picks — at which point onValueChange fires reliably.
-  const selectValue = value === null ? FOREVER_RETENTION_VALUE : String(value);
-
-  const persist = (next: number | null) => {
-    lastSavedRef.current = next;
-    onSave(next);
-  };
-
-  // Route every save through here so reductions (preset or custom) are
-  // confirmed before touching the persisted value.
-  const requestPersist = (next: number | null) => {
-    if (next === value) return;
-    if (isRetentionReduction(value, next)) {
-      setPendingValue(next);
-      return;
-    }
-    persist(next);
-  };
-
-  const handleSelectChange = (next: string) => {
-    if (next === CUSTOM_RETENTION_VALUE) {
-      focusCustomOnShowRef.current = true;
-      setShowCustom(true);
-      return;
-    }
-    pickedPresetRef.current = true;
-    setShowCustom(false);
-    requestPersist(
-      next === FOREVER_RETENTION_VALUE ? null : parseInt(next, 10)
-    );
-  };
-
-  // Closing the reopened dropdown without picking a preset returns to the
-  // custom input (the stored value is still custom).
-  const handleOpenChange = (open: boolean) => {
-    setSelectOpen(open);
-    if (open) return;
-    if (!pickedPresetRef.current && valueIsCustomRetention(value)) {
-      setShowCustom(true);
-    }
-    pickedPresetRef.current = false;
-  };
-
-  const handleCustomBlur = () => {
-    // Empty input reverts the field to Forever.
-    if (customDays.trim() === "") {
-      setShowCustom(false);
-      requestPersist(null);
-      return;
-    }
-    // Invalid input reverts to the last persisted selection.
-    if (!isValidCustomRetention(customDays)) {
-      syncToValue(value);
-      return;
-    }
-
-    const parsed = parseInt(customDays, 10);
-    const normalized = String(parsed);
-    if (normalized !== customDays) setCustomDays(normalized);
-    requestPersist(parsed);
-  };
-
-  // Restore Default → back to Forever.
-  const handleRestoreDefault = () => {
-    setShowCustom(false);
-    requestPersist(null);
-  };
-
-  // More → leave custom mode and reopen the preset dropdown.
-  const handleReopenPresets = () => {
-    setShowCustom(false);
-    setSelectOpen(true);
-  };
-
-  const handleConfirmReduction = () => {
-    if (pendingValue !== null) persist(pendingValue);
-    setPendingValue(null);
-  };
-
-  const handleCancelReduction = () => {
-    // Discard the pending change and restore the UI to the persisted value.
-    setPendingValue(null);
-    syncToValue(value);
-  };
-
-  const customInvalid =
-    customDays !== "" && !isValidCustomRetention(customDays);
-
-  const iconButtonProps = {
-    prominence: "tertiary",
-    size: "xs",
-    type: "button",
-    disabled,
-  } as const;
-
-  return (
-    <div className="flex flex-col gap-2 w-full">
-      {showCustom ? (
-        <div className="flex flex-col gap-1 w-full">
-          <InputTypeIn
-            ref={customInputRef}
-            inputMode="numeric"
-            pattern="[0-9]*"
-            placeholder="In days"
-            value={customDays}
-            onChange={(e) => setCustomDays(e.target.value)}
-            onBlur={handleCustomBlur}
-            variant={
-              disabled ? "disabled" : customInvalid ? "error" : undefined
-            }
-            rightChildren={
-              <Section flexDirection="row" gap={0.125} width="fit" height="fit">
-                <Button
-                  icon={SvgRevert}
-                  tooltip="Restore Default"
-                  onClick={handleRestoreDefault}
-                  {...iconButtonProps}
-                />
-                <Button
-                  icon={SvgChevronDown}
-                  tooltip="More"
-                  onClick={handleReopenPresets}
-                  {...iconButtonProps}
-                />
-              </Section>
-            }
-          />
-          {customInvalid && (
-            <Text font="secondary-body" color="text-03">
-              {`Enter a whole number of days between 1 and ${MAX_RETENTION_DAYS}.`}
-            </Text>
-          )}
-        </div>
-      ) : (
-        <InputSelect
-          value={selectValue}
-          onValueChange={handleSelectChange}
-          open={selectOpen}
-          onOpenChange={handleOpenChange}
-          disabled={disabled}
-        >
-          <InputSelect.Trigger />
-          <InputSelect.Content>
-            <InputSelect.Item value={FOREVER_RETENTION_VALUE}>
-              Forever
-            </InputSelect.Item>
-            {RETENTION_PRESETS.map((preset) => (
-              <InputSelect.Item key={preset.days} value={String(preset.days)}>
-                {preset.label}
-              </InputSelect.Item>
-            ))}
-            <InputSelect.Separator />
-            <InputSelect.Item value={CUSTOM_RETENTION_VALUE}>
-              Custom Retention
-            </InputSelect.Item>
-          </InputSelect.Content>
-        </InputSelect>
-      )}
-
-      {pendingValue !== null && (
-        <GenericConfirmModal
-          title="Reduce chat retention?"
-          message={`Chats with no activity for longer than ${pendingValue} ${
-            pendingValue === 1 ? "day" : "days"
-          } will be permanently deleted. This cannot be undone.`}
-          confirmText="Reduce retention"
-          onClose={handleCancelReduction}
-          onConfirm={handleConfirmReduction}
-        />
-      )}
-    </div>
-  );
-}
-
 export default function ChatPreferencesPage() {
-  const router = useRouter();
+  const t = useTranslations("admin.chatPreferences");
+  const plans = usePlans();
+  const betaTag = useBetaTag();
+  const adminRouteTitle = useAdminRouteTitle();
+  const navigation = useNavigation();
   const settings = useSettings();
   const s = settings;
-  // Search Mode toggle is Business+; Chat Retention is Enterprise-only.
+  // Search Mode toggle is Business+.
   const businessTier = useTierAtLeast(Tier.BUSINESS);
-  const enterpriseTier = useTierAtLeast(Tier.ENTERPRISE);
 
   // Local state for text fields (save-on-blur)
   const [companyName, setCompanyName] = useState(s.company_name ?? "");
@@ -667,7 +263,7 @@ export default function ChatPreferencesPage() {
       setCompanyName(incoming);
       savedCompanyName.current = incoming;
     }
-  }, [s.company_name]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [s.company_name]);
 
   useEffect(() => {
     const incoming = s.company_description ?? "";
@@ -678,7 +274,7 @@ export default function ChatPreferencesPage() {
       setCompanyDescription(incoming);
       savedCompanyDescription.current = incoming;
     }
-  }, [s.company_description]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [s.company_description]);
 
   // Tools availability
   const { tools: availableTools } = useAvailableTools();
@@ -696,132 +292,57 @@ export default function ChatPreferencesPage() {
   const openURLTool = availableTools.find(
     (t) => t.in_code_tool_id === OPEN_URL_TOOL_ID
   );
-  const codeInterpreterTool = availableTools.find(
-    (t) => t.in_code_tool_id === PYTHON_TOOL_ID
-  );
-  const codingAgentTool = availableTools.find(
-    (t) => t.in_code_tool_id === CODING_AGENT_TOOL_ID
-  );
 
   // Connectors
   const { ccPairs } = useCCPairs();
   const uniqueSources = Array.from(new Set(ccPairs.map((p) => p.source)));
 
-  // MCP servers and OpenAPI tools
-  const { mcpData } = useMcpServersForAgentEditor();
-  const { openApiTools: openApiToolsRaw } = useOpenApiTools();
-  const mcpServers = mcpData?.mcp_servers ?? [];
-  const openApiTools = openApiToolsRaw ?? [];
-
-  const mcpServersWithTools = mcpServers.map((server) => ({
-    server,
-    tools: availableTools
-      .filter((tool) => tool.mcp_server_id === server.id)
-      .map((tool) => ({
-        id: tool.id,
-        icon: getActionIcon(server.server_url, server.name),
-        name: tool.display_name || tool.name,
-        description: tool.description,
-      })),
-  }));
-
   // Default agent configuration (system prompt)
-  const { data: defaultAgentConfig, mutate: mutateDefaultAgent } =
-    useSWR<DefaultAgentConfiguration>(
-      SWR_KEYS.defaultAssistantConfig,
-      errorHandlingFetcher
-    );
-
+  const {
+    data: defaultAgentConfig,
+    mutate: mutateDefaultAgent,
+    updateTools,
+  } = useDefaultAssistantConfiguration();
   const enabledToolIds = defaultAgentConfig?.tool_ids ?? [];
-
-  const isToolEnabled = useCallback(
-    (toolDbId: number) => enabledToolIds.includes(toolDbId),
-    [enabledToolIds]
-  );
-
-  const saveToolIds = useCallback(
-    async (newToolIds: number[]) => {
-      // Optimistic update so subsequent toggles read fresh state
-      const optimisticData = defaultAgentConfig
-        ? { ...defaultAgentConfig, tool_ids: newToolIds }
-        : undefined;
-      try {
-        await mutateDefaultAgent(
-          async () => {
-            const response = await fetch("/api/admin/default-assistant", {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ tool_ids: newToolIds }),
-            });
-            if (!response.ok) {
-              const errorMsg = (await response.json()).detail;
-              throw new Error(errorMsg);
-            }
-            return optimisticData;
-          },
-          { optimisticData, revalidate: true }
-        );
-        toast.success("Tools updated");
-      } catch {
-        toast.error("Failed to update tools");
-      }
-    },
-    [defaultAgentConfig, mutateDefaultAgent]
-  );
-
-  const toggleTool = useCallback(
-    (toolDbId: number, enabled: boolean) => {
-      const newToolIds = enabled
-        ? [...enabledToolIds, toolDbId]
-        : enabledToolIds.filter((id) => id !== toolDbId);
-      void saveToolIds(newToolIds);
-    },
-    [enabledToolIds, saveToolIds]
-  );
-
-  const toggleTools = useCallback(
-    (toolDbIds: number[], enabled: boolean) => {
-      const idsSet = new Set(toolDbIds);
-      const withoutIds = enabledToolIds.filter((id) => !idsSet.has(id));
-      const newToolIds = enabled ? [...withoutIds, ...toolDbIds] : withoutIds;
-      void saveToolIds(newToolIds);
-    },
-    [enabledToolIds, saveToolIds]
-  );
+  const isToolEnabled = (toolDbId: number) => enabledToolIds.includes(toolDbId);
+  const toggleTools = async (toolDbIds: number[], enabled: boolean) => {
+    try {
+      await updateTools(toolDbIds, enabled);
+    } catch {
+      toast.error(t("toasts.toolsUpdateFailed"));
+    }
+  };
+  const toggleTool = (toolDbId: number, enabled: boolean) => {
+    void toggleTools([toolDbId], enabled);
+  };
 
   // System prompt modal state
   const [systemPromptModalOpen, setSystemPromptModalOpen] = useState(false);
 
   const saveSettings = useCallback(
     async (updates: Partial<Settings>) => {
-      const currentSettings = settings;
-      if (!currentSettings) return;
-
-      const newSettings: Settings = {
-        ...toSettings(currentSettings),
-        ...updates,
-      };
-
+      // Only the changed fields: the server keeps the rest, so overlapping
+      // saves do not write back each other's old values
       try {
         const response = await fetch("/api/admin/settings", {
-          method: "PUT",
+          method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(newSettings),
+          body: JSON.stringify(updates),
         });
 
         if (!response.ok) {
-          const errorMsg = (await response.json()).detail;
-          throw new Error(errorMsg);
+          throw new Error(
+            await parseErrorDetail(response, t("toasts.settingsUpdateFailed"))
+          );
         }
 
-        router.refresh();
+        navigation.refresh();
         await mutate(SWR_KEYS.settings);
-        toast.success("Settings updated");
       } catch (error) {
-        toast.error("Failed to update settings");
+        toast.error(t("toasts.settingsUpdateFailed"));
       }
     },
-    [settings, router]
+    [navigation, t]
   );
 
   return (
@@ -829,69 +350,34 @@ export default function ChatPreferencesPage() {
       <SettingsLayouts.Root>
         <SettingsLayouts.Header
           icon={route.icon}
-          title={route.title}
-          description="Organization-wide chat settings and defaults. Users can override some of these in their personal settings."
+          title={adminRouteTitle(route)}
+          description={t("header.description")}
           divider
         />
 
         <SettingsLayouts.Body>
-          {/* Features */}
-          <Card border="solid" rounding="lg">
+          {/* Chat */}
+          <Card border="solid" rounding={4}>
             <Section alignItems="stretch">
-              <Disabled
-                disabled={!businessTier || uniqueSources.length === 0}
-                allowClick={businessTier}
-                tooltip={
-                  !businessTier
-                    ? "Search Mode requires the Business or Enterprise plan."
-                    : "Set up connectors to use Search Mode"
-                }
-              >
-                <InputHorizontal
-                  title="Search Mode"
-                  tag={
-                    !businessTier
-                      ? {
-                          title: "Business Plan",
-                          color: "amber",
-                          icon: SvgOrganization,
-                        }
-                      : { title: "beta", color: "blue" }
-                  }
-                  description="UI mode for quick document search across your organization."
-                  disabled={!businessTier || uniqueSources.length === 0}
-                  withLabel
-                >
-                  <Switch
-                    checked={
-                      businessTier ? (s.search_ui_enabled ?? true) : false
-                    }
-                    onCheckedChange={(checked) => {
-                      void saveSettings({ search_ui_enabled: checked });
-                    }}
-                    disabled={!businessTier || uniqueSources.length === 0}
-                  />
-                </InputHorizontal>
-              </Disabled>
               <InputHorizontal
-                title="Auto-Detect Search Filters"
-                description="Automatically apply source and time filters inferred from the search query."
+                title={t("defaultLanguage.title")}
+                description={t("defaultLanguage.description")}
                 withLabel
+                fillInput
               >
-                <Switch
-                  checked={s.auto_detect_search_filters ?? true}
-                  onCheckedChange={(checked) => {
-                    void saveSettings({ auto_detect_search_filters: checked });
+                <LanguageSelect
+                  value={s.default_language}
+                  onChange={(language) => {
+                    void saveSettings({ default_language: language });
                   }}
                 />
               </InputHorizontal>
               <InputHorizontal
-                title="Multi-Model Generation"
-                tag={{ title: "beta", color: "blue" }}
-                description="Allow multiple models to generate responses in parallel in chat."
+                title={t("multiModel.title")}
+                description={t("multiModel.description")}
                 withLabel
               >
-                <Switch
+                <InputSwitch
                   checked={s.multi_model_chat_enabled ?? true}
                   onCheckedChange={(checked) => {
                     void saveSettings({ multi_model_chat_enabled: checked });
@@ -899,11 +385,11 @@ export default function ChatPreferencesPage() {
                 />
               </InputHorizontal>
               <InputHorizontal
-                title="Deep Research"
-                description="Agentic research system that works across the web and connected sources. Uses significantly more tokens per query."
+                title={t("deepResearch.title")}
+                description={t("deepResearch.description")}
                 withLabel
               >
-                <Switch
+                <InputSwitch
                   checked={s.deep_research_enabled ?? true}
                   onCheckedChange={(checked) => {
                     void saveSettings({ deep_research_enabled: checked });
@@ -911,45 +397,76 @@ export default function ChatPreferencesPage() {
                 />
               </InputHorizontal>
               <InputHorizontal
-                title="Chat Auto-Scroll"
-                description="Automatically scroll to new content as chat generates response. Users can override this in their personal settings."
+                title={t("browser.title")}
+                description={t("browser.description")}
                 withLabel
               >
-                <Switch
+                <InputSwitch
+                  checked={s.browser_enabled ?? true}
+                  onCheckedChange={(checked) => {
+                    void saveSettings({ browser_enabled: checked });
+                  }}
+                />
+              </InputHorizontal>
+              <InputHorizontal
+                title={t("autoScroll.title")}
+                description={t("autoScroll.description")}
+                withLabel
+              >
+                <InputSwitch
                   checked={s.auto_scroll ?? false}
                   onCheckedChange={(checked) => {
                     void saveSettings({ auto_scroll: checked });
                   }}
                 />
               </InputHorizontal>
+              {/* Below Business, or with no connectors, the row stays as is;
+              only its switch is locked. */}
               <InputHorizontal
-                title="Temperature Control"
-                description="Let users adjust the temperature (creativity) of model responses from the model picker in chat."
+                title={t("searchMode.title")}
+                tag={!businessTier ? plans[Tier.BUSINESS].tag : betaTag}
+                description={t("searchMode.description")}
+                withLabel
+                disabled={!businessTier || uniqueSources.length === 0}
+                disabledTooltip={
+                  !businessTier
+                    ? plans[Tier.BUSINESS].tooltip
+                    : t("searchMode.noConnectorsTooltip")
+                }
+              >
+                <InputSwitch
+                  checked={businessTier ? (s.search_ui_enabled ?? true) : false}
+                  onCheckedChange={(checked) => {
+                    void saveSettings({ search_ui_enabled: checked });
+                  }}
+                />
+              </InputHorizontal>
+              <InputHorizontal
+                title={t("autoDetectFilters.title")}
+                description={t("autoDetectFilters.description")}
                 withLabel
               >
-                <Switch
-                  checked={s.temperature_override_enabled ?? false}
+                <InputSwitch
+                  checked={s.auto_detect_search_filters ?? true}
                   onCheckedChange={(checked) => {
-                    void saveSettings({
-                      temperature_override_enabled: checked,
-                    });
+                    void saveSettings({ auto_detect_search_filters: checked });
                   }}
                 />
               </InputHorizontal>
             </Section>
           </Card>
 
-          <Divider paddingParallel="fit" paddingPerpendicular="fit" />
+          <Divider paddingParallel={0} paddingPerpendicular={0} />
 
-          {/* Team Context */}
-          <Section gap={1}>
+          {/* Team context */}
+          <Section gap={4}>
             <InputVertical
-              title="Team Name"
-              subDescription="This is added to all chat sessions as additional context to provide a richer/customized experience."
+              title={t("teamName.title")}
+              subDescription={t("teamName.description")}
               withLabel
             >
               <InputTypeIn
-                placeholder="Enter team name"
+                placeholder={t("teamName.placeholder")}
                 value={companyName}
                 onChange={(e) => setCompanyName(e.target.value)}
                 onBlur={() => {
@@ -964,12 +481,14 @@ export default function ChatPreferencesPage() {
             </InputVertical>
 
             <InputVertical
-              title="Team Context"
-              subDescription="Users can also provide additional individual context in their personal settings."
+              title={t("teamContext.title")}
+              subDescription={t("teamContext.description")}
               withLabel
             >
               <InputTextArea
-                placeholder="Describe your team and how Onyx should behave."
+                placeholder={t("teamContext.placeholder", {
+                  appName: settings.appName,
+                })}
                 rows={4}
                 maxRows={10}
                 autoResize
@@ -988,94 +507,96 @@ export default function ChatPreferencesPage() {
           </Section>
 
           <InputHorizontal
-            title="System Prompt"
-            description="Base prompt for all chats, agents, and projects. Modify with caution: Significant changes may degrade response quality."
+            title={t("systemPrompt.title")}
+            description={t("systemPrompt.description")}
           >
             <Button
               prominence="tertiary"
               icon={SvgAddLines}
               onClick={() => setSystemPromptModalOpen(true)}
             >
-              Modify Prompt
+              {t("systemPrompt.modifyButton.label")}
             </Button>
           </InputHorizontal>
 
-          <Divider paddingParallel="fit" paddingPerpendicular="fit" />
+          <Divider paddingParallel={0} paddingPerpendicular={0} />
 
           <Disabled disabled={s.disable_default_assistant ?? false}>
             <div>
-              <Section gap={1.5}>
+              <Section gap={6}>
                 {/* Connectors */}
-                <Section gap={0.75}>
-                  <Content
-                    title="Connectors"
-                    sizePreset="main-content"
-                    variant="section"
-                  />
-
+                <Section gap={3}>
                   <Section
                     flexDirection="row"
                     justifyContent="between"
                     alignItems="center"
-                    gap={0.25}
+                    gap={1}
+                    wrap
                   >
-                    {uniqueSources.length === 0 ? (
-                      <EmptyMessageCard
-                        sizePreset="main-ui"
-                        title="No connectors set up"
+                    <Section width="fit" alignItems="start">
+                      <Content
+                        font="main-content-emphasis"
+                        title={t("connectors.title")}
+                        description={t("connectors.description")}
                       />
-                    ) : (
-                      <>
-                        <Section
-                          flexDirection="row"
-                          justifyContent="start"
-                          alignItems="center"
-                          gap={0.25}
-                        >
-                          {uniqueSources.slice(0, 3).map((source) => {
-                            const meta = getSourceMetadata(source);
-                            return (
-                              <div key={source} className="w-40">
-                                <Card padding="sm" border="solid">
-                                  <Content
-                                    icon={meta.icon}
-                                    title={meta.displayName}
-                                    sizePreset="main-ui"
-                                  />
-                                </Card>
-                              </div>
-                            );
-                          })}
-                        </Section>
-
-                        <Button
-                          href="/admin/indexing/status"
-                          prominence="tertiary"
-                          rightIcon={SvgExternalLink}
-                        >
-                          Manage All
-                        </Button>
-                      </>
+                    </Section>
+                    {uniqueSources.length > 0 && (
+                      <Button
+                        {...navigation.linkTo("/admin/indexing-status")}
+                        prominence="tertiary"
+                        rightIcon={SvgExternalLink}
+                      >
+                        {t("connectors.manageAllButton.label")}
+                      </Button>
                     )}
                   </Section>
+
+                  {uniqueSources.length === 0 ? (
+                    <EmptyMessageCard
+                      sizePreset="main-ui"
+                      title={t("connectors.empty.title")}
+                    />
+                  ) : (
+                    <Section
+                      flexDirection="row"
+                      justifyContent="start"
+                      alignItems="center"
+                      gap={1}
+                      wrap
+                    >
+                      {uniqueSources.map((source) => {
+                        const meta = getSourceMetadata(source);
+                        return (
+                          <div key={source} className="w-40">
+                            <Card padding={2} border="solid">
+                              <Content
+                                font="main-ui-action"
+                                icon={meta.icon}
+                                title={meta.displayName}
+                              />
+                            </Card>
+                          </div>
+                        );
+                      })}
+                    </Section>
+                  )}
                 </Section>
 
                 {/* Actions & Tools */}
-                <SimpleCollapsible>
-                  <SimpleCollapsible.Header
-                    title="Actions & Tools"
-                    description="Tools and capabilities available for chat to use. This does not apply to agents."
-                  />
-                  <SimpleCollapsible.Content>
-                    <Section gap={0.5} alignItems="stretch">
+                <Collapsible
+                  title={t("tools.title")}
+                  description={t("tools.description")}
+                >
+                  <Section gap={6} alignItems="stretch">
+                    <Section gap={2} alignItems="stretch">
                       {vectorDbEnabled && searchTool && (
-                        <Card border="solid" rounding="lg">
+                        <Card border="solid" rounding={4}>
                           <InputHorizontal
-                            title="Internal Search"
-                            description="Search through your organization's connected knowledge base and documents."
+                            title={t("tools.internalSearch.title")}
+                            description={t("tools.internalSearch.description")}
                             withLabel
                           >
-                            <Switch
+                            <InputSwitch
                               checked={isToolEnabled(searchTool.id)}
                               onCheckedChange={(checked) =>
                                 void toggleTool(searchTool.id, checked)
@@ -1085,18 +606,20 @@ export default function ChatPreferencesPage() {
                         </Card>
                       )}
 
-                      <Disabled
-                        disabled={!imageGenTool}
-                        tooltip="Image generation requires a configured model. Set one up under Configuration > Image Generation, or ask an admin."
-                      >
-                        <Card border="solid" rounding="lg">
+                      {/* The card dims as a whole. allowClick keeps the row's
+                          hover, which shows the reason beside the switch. */}
+                      <Disabled disabled={!imageGenTool} allowClick>
+                        <Card border="solid" rounding={4}>
                           <InputHorizontal
-                            title="Image Generation"
-                            description="Generate and manipulate images using AI-powered tools."
+                            title={t("tools.imageGeneration.title")}
+                            description={t("tools.imageGeneration.description")}
                             disabled={!imageGenTool}
+                            disabledTooltip={t(
+                              "tools.imageGeneration.disabledTooltip"
+                            )}
                             withLabel
                           >
-                            <Switch
+                            <InputSwitch
                               checked={
                                 imageGenTool
                                   ? isToolEnabled(imageGenTool.id)
@@ -1106,21 +629,20 @@ export default function ChatPreferencesPage() {
                                 imageGenTool &&
                                 void toggleTool(imageGenTool.id, checked)
                               }
-                              disabled={!imageGenTool}
                             />
                           </InputHorizontal>
                         </Card>
                       </Disabled>
 
-                      <Disabled disabled={!webSearchTool}>
-                        <Card border="solid" rounding="lg">
+                      <Disabled disabled={!webSearchTool} allowClick>
+                        <Card border="solid" rounding={4}>
                           <InputHorizontal
-                            title="Web Search"
-                            description="Search the web for real-time information and up-to-date results."
+                            title={t("tools.webSearch.title")}
+                            description={t("tools.webSearch.description")}
                             disabled={!webSearchTool}
                             withLabel
                           >
-                            <Switch
+                            <InputSwitch
                               checked={
                                 webSearchTool
                                   ? isToolEnabled(webSearchTool.id)
@@ -1130,21 +652,20 @@ export default function ChatPreferencesPage() {
                                 webSearchTool &&
                                 void toggleTool(webSearchTool.id, checked)
                               }
-                              disabled={!webSearchTool}
                             />
                           </InputHorizontal>
                         </Card>
                       </Disabled>
 
-                      <Disabled disabled={!openURLTool}>
-                        <Card border="solid" rounding="lg">
+                      <Disabled disabled={!openURLTool} allowClick>
+                        <Card border="solid" rounding={4}>
                           <InputHorizontal
-                            title="Open URL"
-                            description="Fetch and read content from web URLs."
+                            title={t("tools.openUrl.title")}
+                            description={t("tools.openUrl.description")}
                             disabled={!openURLTool}
                             withLabel
                           >
-                            <Switch
+                            <InputSwitch
                               checked={
                                 openURLTool
                                   ? isToolEnabled(openURLTool.id)
@@ -1154,257 +675,87 @@ export default function ChatPreferencesPage() {
                                 openURLTool &&
                                 void toggleTool(openURLTool.id, checked)
                               }
-                              disabled={!openURLTool}
-                            />
-                          </InputHorizontal>
-                        </Card>
-                      </Disabled>
-
-                      <Disabled disabled={!codeInterpreterTool}>
-                        <Card border="solid" rounding="lg">
-                          <InputHorizontal
-                            title="Code Interpreter"
-                            description="Generate and run code."
-                            disabled={!codeInterpreterTool}
-                            withLabel
-                          >
-                            <Switch
-                              checked={
-                                codeInterpreterTool
-                                  ? isToolEnabled(codeInterpreterTool.id)
-                                  : false
-                              }
-                              onCheckedChange={(checked) =>
-                                codeInterpreterTool &&
-                                void toggleTool(codeInterpreterTool.id, checked)
-                              }
-                              disabled={!codeInterpreterTool}
-                            />
-                          </InputHorizontal>
-                        </Card>
-                      </Disabled>
-
-                      <Disabled disabled={!codingAgentTool}>
-                        <Card border="solid" rounding="lg">
-                          <InputHorizontal
-                            title="Coding Agent"
-                            description="Investigate a GitHub repository and answer questions about its code."
-                            disabled={!codingAgentTool}
-                            withLabel
-                          >
-                            <Switch
-                              checked={
-                                codingAgentTool
-                                  ? isToolEnabled(codingAgentTool.id)
-                                  : false
-                              }
-                              onCheckedChange={(checked) =>
-                                codingAgentTool &&
-                                void toggleTool(codingAgentTool.id, checked)
-                              }
-                              disabled={!codingAgentTool}
                             />
                           </InputHorizontal>
                         </Card>
                       </Disabled>
                     </Section>
 
-                    {/* Separator between built-in tools and MCP/OpenAPI tools */}
-                    {(mcpServersWithTools.length > 0 ||
-                      openApiTools.length > 0) && (
-                      <Divider
-                        paddingPerpendicular="sm"
-                        paddingParallel="fit"
-                      />
-                    )}
-
-                    {/* MCP Servers & OpenAPI Tools */}
-                    <Section gap={0.5}>
-                      {mcpServersWithTools.map(({ server, tools }) => (
-                        <MCPServerCard
-                          key={server.id}
-                          server={server}
-                          tools={tools}
-                          isToolEnabled={isToolEnabled}
-                          onToggleTool={toggleTool}
-                          onToggleTools={toggleTools}
-                        />
-                      ))}
-                      {openApiTools.map((tool) => (
-                        <Card key={tool.id} border="solid" rounding="lg">
-                          <InputHorizontal
-                            icon={SvgActions}
-                            title={tool.display_name || tool.name}
-                            description={tool.description}
-                            withLabel
-                          >
-                            <Switch
-                              checked={isToolEnabled(tool.id)}
-                              onCheckedChange={(checked) =>
-                                toggleTool(tool.id, checked)
-                              }
-                            />
-                          </InputHorizontal>
-                        </Card>
-                      ))}
-                    </Section>
-                  </SimpleCollapsible.Content>
-                </SimpleCollapsible>
+                    <MessageCard
+                      variant="info"
+                      title={markdown(
+                        t("tools.pluginsNote", {
+                          url: ADMIN_ROUTES.INTEGRATIONS.path,
+                        })
+                      )}
+                    />
+                  </Section>
+                </Collapsible>
               </Section>
             </div>
           </Disabled>
 
-          <Divider paddingParallel="fit" paddingPerpendicular="fit" />
+          <Divider paddingParallel={0} paddingPerpendicular={0} />
 
           {/* Advanced Options */}
-          <SimpleCollapsible defaultOpen={false}>
-            <SimpleCollapsible.Header title="Advanced Options" />
-            <SimpleCollapsible.Content>
-              <Section gap={1}>
-                <Card border="solid" rounding="lg">
-                  <Section alignItems="stretch">
-                    <Disabled
-                      disabled={!enterpriseTier}
-                      tooltip="Chat history retention is an Enterprise Plan feature."
-                    >
-                      <InputHorizontal
-                        title="Keep Chat History"
-                        description="Specify how long Onyx should retain chats in your organization."
-                        tag={
-                          !enterpriseTier
-                            ? {
-                                title: "Enterprise Plan",
-                                color: "amber",
-                                icon: SvgOrganization,
-                              }
-                            : undefined
-                        }
-                        disabled={!enterpriseTier}
-                        withLabel
-                        fillInput
-                      >
-                        <RetentionField
-                          value={s.maximum_chat_retention_days ?? null}
-                          disabled={!enterpriseTier}
-                          onSave={(maximum_chat_retention_days) =>
-                            void saveSettings({ maximum_chat_retention_days })
-                          }
-                        />
-                      </InputHorizontal>
-                    </Disabled>
+          <Collapsible defaultOpen={false} title={t("advanced.title")}>
+            <Section gap={4}>
+              <Card border="solid" rounding={4}>
+                <InputVertical
+                  title={t("fileLimits.title")}
+                  description={t("fileLimits.description")}
+                  withLabel
+                >
+                  <FileSizeLimitFields
+                    saveSettings={saveSettings}
+                    initialUploadSizeMb={
+                      (s.user_file_max_upload_size_mb ?? 0) <= 0
+                        ? (s.default_user_file_max_upload_size_mb?.toString() ??
+                          "100")
+                        : s.user_file_max_upload_size_mb!.toString()
+                    }
+                    defaultUploadSizeMb={
+                      s.default_user_file_max_upload_size_mb?.toString() ??
+                      "100"
+                    }
+                    initialTokenThresholdK={
+                      s.file_token_count_threshold_k == null
+                        ? (s.default_file_token_count_threshold_k?.toString() ??
+                          "200")
+                        : s.file_token_count_threshold_k === 0
+                          ? ""
+                          : s.file_token_count_threshold_k.toString()
+                    }
+                    defaultTokenThresholdK={
+                      s.default_file_token_count_threshold_k?.toString() ??
+                      "200"
+                    }
+                    maxAllowedUploadSizeMb={s.max_allowed_upload_size_mb}
+                  />
+                </InputVertical>
+              </Card>
 
-                    <InputHorizontal
-                      title="Query History Visibility"
-                      description="Control how your organization's full chat history appears in the Admin Panel."
-                      withLabel
-                      fillInput
-                    >
-                      <InputSelect
-                        value={s.query_history_type ?? QueryHistoryType.NORMAL}
-                        onValueChange={(value) => {
-                          void saveSettings({
-                            query_history_type: value as QueryHistoryType,
-                          });
-                        }}
-                      >
-                        <InputSelect.Trigger />
-                        <InputSelect.Content>
-                          <InputSelect.Item
-                            value={QueryHistoryType.NORMAL}
-                            description="All queries are visible to admins and linked to individual users."
-                          >
-                            Show with User Info
-                          </InputSelect.Item>
-                          <InputSelect.Item
-                            value={QueryHistoryType.ANONYMIZED}
-                            description="Queries are visible to admins with user identity removed"
-                          >
-                            Anonymized
-                          </InputSelect.Item>
-                          <InputSelect.Item
-                            value={QueryHistoryType.DISABLED}
-                            description="Query history reporting is disabled."
-                          >
-                            Hidden
-                          </InputSelect.Item>
-                        </InputSelect.Content>
-                      </InputSelect>
-                    </InputHorizontal>
-                  </Section>
-                </Card>
-
-                <Card border="solid" rounding="lg">
-                  <InputVertical
-                    title="File Attachment Size Limit"
-                    description="Files attached in chats and projects must fit within both limits to be accepted. Larger files increase latency, memory usage, and token costs."
+              <Card border="solid" rounding={4}>
+                <Section>
+                  <InputHorizontal
+                    title={t("disableDefaultChat.title")}
+                    description={markdown(t("disableDefaultChat.description"))}
                     withLabel
                   >
-                    <FileSizeLimitFields
-                      saveSettings={saveSettings}
-                      initialUploadSizeMb={
-                        (s.user_file_max_upload_size_mb ?? 0) <= 0
-                          ? (s.default_user_file_max_upload_size_mb?.toString() ??
-                            "100")
-                          : s.user_file_max_upload_size_mb!.toString()
-                      }
-                      defaultUploadSizeMb={
-                        s.default_user_file_max_upload_size_mb?.toString() ??
-                        "100"
-                      }
-                      initialTokenThresholdK={
-                        s.file_token_count_threshold_k == null
-                          ? (s.default_file_token_count_threshold_k?.toString() ??
-                            "200")
-                          : s.file_token_count_threshold_k === 0
-                            ? ""
-                            : s.file_token_count_threshold_k.toString()
-                      }
-                      defaultTokenThresholdK={
-                        s.default_file_token_count_threshold_k?.toString() ??
-                        "200"
-                      }
-                      maxAllowedUploadSizeMb={s.max_allowed_upload_size_mb}
+                    <InputSwitch
+                      id="disable_default_assistant"
+                      checked={s.disable_default_assistant ?? false}
+                      onCheckedChange={(checked) => {
+                        void saveSettings({
+                          disable_default_assistant: checked,
+                        });
+                      }}
                     />
-                  </InputVertical>
-                </Card>
-
-                <Card border="solid" rounding="lg">
-                  <Section>
-                    <InputHorizontal
-                      title="Allow Anonymous Users"
-                      description="Allow anyone to start chats without logging in. They do not see any other chats and cannot create agents or update settings."
-                      withLabel
-                    >
-                      <Switch
-                        checked={s.anonymous_user_enabled ?? false}
-                        onCheckedChange={(checked) => {
-                          void saveSettings({
-                            anonymous_user_enabled: checked,
-                          });
-                        }}
-                      />
-                    </InputHorizontal>
-
-                    <InputHorizontal
-                      title="Always Start with an Agent"
-                      description="This removes the default chat. Users will always start in an agent, and new chats will be created in their last active agent. Set featured agents to help new users get started."
-                      withLabel
-                    >
-                      <Switch
-                        id="disable_default_assistant"
-                        checked={s.disable_default_assistant ?? false}
-                        onCheckedChange={(checked) => {
-                          void saveSettings({
-                            disable_default_assistant: checked,
-                          });
-                        }}
-                      />
-                    </InputHorizontal>
-                  </Section>
-                </Card>
-              </Section>
-            </SimpleCollapsible.Content>
-          </SimpleCollapsible>
+                  </InputHorizontal>
+                </Section>
+              </Card>
+            </Section>
+          </Collapsible>
         </SettingsLayouts.Body>
       </SettingsLayouts.Root>
 
@@ -1428,14 +779,17 @@ export default function ChatPreferencesPage() {
                   body: JSON.stringify({ system_prompt }),
                 });
                 if (!response.ok) {
-                  const errorMsg = (await response.json()).detail;
-                  throw new Error(errorMsg);
+                  throw new Error(
+                    await parseErrorDetail(
+                      response,
+                      t("toasts.systemPromptUpdateFailed")
+                    )
+                  );
                 }
                 await mutateDefaultAgent();
                 setSystemPromptModalOpen(false);
-                toast.success("System prompt updated");
               } catch {
-                toast.error("Failed to update system prompt");
+                toast.error(t("toasts.systemPromptUpdateFailed"));
               }
             }}
           >
@@ -1451,16 +805,16 @@ export default function ChatPreferencesPage() {
                 <Form>
                   <Modal.Header
                     icon={SvgAddLines}
-                    title="System Prompt"
-                    description="This base prompt is prepended to all chats, agents, and projects."
+                    title={t("systemPrompt.title")}
+                    description={t("systemPrompt.modal.description")}
                     onClose={() => setSystemPromptModalOpen(false)}
                   />
                   <Modal.Body>
-                    <Section gap={0.25} alignItems="start">
+                    <Section gap={1} alignItems="start">
                       <Hoverable.Root group="systemPromptRestore" width="full">
                         <InputTextAreaField
                           name="system_prompt"
-                          placeholder="Enter your system prompt..."
+                          placeholder={t("systemPrompt.modal.placeholder")}
                           rows={8}
                           maxRows={20}
                           autoResize
@@ -1471,7 +825,7 @@ export default function ChatPreferencesPage() {
                             >
                               <Button
                                 icon={SvgRefreshCw}
-                                tooltip="Restore default"
+                                tooltip={t("systemPrompt.modal.restoreTooltip")}
                                 prominence="internal"
                                 onClick={handleRestore}
                               />
@@ -1481,14 +835,29 @@ export default function ChatPreferencesPage() {
                       </Hoverable.Root>
                       <Text font="secondary-body" color="text-03">
                         {markdown(
-                          "You can use the following placeholders in your prompt:\n`{{CURRENT_DATETIME}}` - Current date and day of the week in a human-readable format.\n`{{CITATION_GUIDANCE}}` - Instructions for providing citations when facts are retrieved from search tools.\nOnly included when search tools are used.\n`{{REMINDER_TAG_DESCRIPTION}}` - Instructions for how to interpret system reminders in user messages."
+                          t("systemPrompt.modal.placeholders.intro"),
+                          // The placeholder names are literal template tokens,
+                          // not copy, so they are passed as ICU arguments to
+                          // keep them out of the translated string.
+                          t("systemPrompt.modal.placeholders.currentDatetime", {
+                            token: "{{CURRENT_DATETIME}}",
+                          }),
+                          t(
+                            "systemPrompt.modal.placeholders.citationGuidance",
+                            { token: "{{CITATION_GUIDANCE}}" }
+                          ),
+                          t("systemPrompt.modal.placeholders.citationNote"),
+                          t("systemPrompt.modal.placeholders.reminderTag", {
+                            token: "{{REMINDER_TAG_DESCRIPTION}}",
+                          })
                         )}
                       </Text>
                     </Section>
                     <MessageCard
-                      title="Modify with caution."
-                      description="System prompt affects all chats, agents, and projects. Significant changes may degrade response quality."
-                      padding="xs"
+                      innerPadding={1}
+                      title={t("systemPrompt.modal.caution.title")}
+                      description={t("systemPrompt.modal.caution.description")}
+                      outerPadding={1}
                     />
                   </Modal.Body>
                   <Modal.Footer>
@@ -1496,14 +865,14 @@ export default function ChatPreferencesPage() {
                       prominence="secondary"
                       onClick={() => setSystemPromptModalOpen(false)}
                     >
-                      Cancel
+                      {t("systemPrompt.modal.cancelButton.label")}
                     </Button>
                     <Button
                       prominence="primary"
                       onClick={submitForm}
                       disabled={!dirty || isSubmitting}
                     >
-                      Save
+                      {t("systemPrompt.modal.saveButton.label")}
                     </Button>
                   </Modal.Footer>
                 </Form>

@@ -1,6 +1,10 @@
-import { LLMProviderName, LLMProviderView } from "@/lib/languageModels/types";
+import {
+  LLMProviderName,
+  type LLMProviderView,
+  type ModelConfiguration,
+} from "@/lib/languageModels/types";
 import { SWR_KEYS } from "@/lib/swr-keys";
-import { toast } from "@/hooks/useToast";
+import { toast } from "@opal/layouts";
 import isEqual from "lodash/isEqual";
 import { parseAzureTargetUri } from "@/lib/azureTargetUri";
 import {
@@ -10,17 +14,38 @@ import {
 } from "@/lib/analytics/utils";
 import {
   BaseLLMFormValues,
+  DefaultModelRequest,
+  ImageModelChange,
+  LlmModalsTranslator,
   TestApiKeyResult,
 } from "@/sections/modals/languageModels/utils";
+
+/** The staged image model changes, as the provider save's `image_models`. */
+function imageModelsRequest(
+  changes: Record<string, ImageModelChange> | undefined
+): {
+  name: string;
+  connected: boolean;
+  custom_display_name?: string | null;
+}[] {
+  return Object.entries(changes ?? {}).map(([name, change]) => ({
+    name,
+    connected: change.connect,
+    ...(change.customDisplayName !== undefined && {
+      custom_display_name: change.customDisplayName,
+    }),
+  }));
+}
 
 // ─── Test helpers ─────────────────────────────────────────────────────────
 
 const submitLlmTestRequest = async (
   payload: Record<string, unknown>,
-  fallbackErrorMessage: string
+  fallbackErrorMessage: string,
+  url = "/api/admin/llm/test"
 ): Promise<TestApiKeyResult> => {
   try {
-    const response = await fetch("/api/admin/llm/test", {
+    const response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -41,6 +66,7 @@ const submitLlmTestRequest = async (
 };
 
 export const testApiKeyHelper = async (
+  t: LlmModalsTranslator,
   providerName: string,
   formValues: Record<string, unknown>,
   apiKey?: string,
@@ -79,26 +105,107 @@ export const testApiKeyHelper = async (
     model: modelName ?? (formValues?.test_model_name as string) ?? "",
   };
 
-  return await submitLlmTestRequest(
-    payload,
-    "An error occurred while testing the API key."
-  );
+  return await submitLlmTestRequest(payload, t("toasts.testApiKeyFailed"));
 };
 
 export const testCustomProvider = async (
+  t: LlmModalsTranslator,
   formValues: Record<string, unknown>
 ): Promise<TestApiKeyResult> => {
   return await submitLlmTestRequest(
     { ...formValues },
-    "An error occurred while testing the custom provider."
+    t("toasts.testCustomProviderFailed")
   );
 };
 
 // ─── Submit provider ──────────────────────────────────────────────────────
 
+/** What a provider save tests and saves with, before the endpoint adds its
+ *  own fields. Undefined fields are left out of the request. */
+export interface ProviderConnectionRequest {
+  provider: string;
+  id?: number;
+  name: string | null | undefined;
+  api_key: string | undefined;
+  api_key_changed: boolean;
+  api_secret?: string;
+  api_secret_changed?: boolean;
+  api_base: string | undefined;
+  model_configurations: ModelConfiguration[];
+}
+
+/**
+ * The endpoints a provider save tests and saves through, when they are not
+ * the provider endpoints chat and voice rows use (e.g. a decision row's).
+ */
+export interface ProviderRequests {
+  /** Tests the connection with one model. */
+  test: (
+    connection: ProviderConnectionRequest,
+    model: string,
+    fallbackErrorMessage: string
+  ) => Promise<TestApiKeyResult>;
+  /** Saves the provider, with the defaults the save moves or clears. */
+  save: (
+    connection: ProviderConnectionRequest,
+    defaultChanges: Record<string, DefaultModelRequest | null>
+  ) => Promise<Response>;
+}
+
+const DECISION_PROVIDER_URL = "/api/admin/llm/decision-provider";
+
+/** The connection fields the decision provider API takes. */
+function decisionConnection(connection: ProviderConnectionRequest) {
+  return {
+    id: connection.id,
+    provider: connection.provider,
+    name: connection.name,
+    api_key: connection.api_key,
+    api_key_changed: connection.api_key_changed,
+    api_secret: connection.api_secret,
+    api_secret_changed: connection.api_secret_changed,
+    api_base: connection.api_base,
+  };
+}
+
+/**
+ * A decision row saves through the decision provider API, which takes the
+ * selected models' names and their admin names instead of the model list.
+ */
+export const decisionProviderRequests: ProviderRequests = {
+  test: (connection, model, fallbackErrorMessage) =>
+    submitLlmTestRequest(
+      { ...decisionConnection(connection), model },
+      fallbackErrorMessage,
+      `${DECISION_PROVIDER_URL}/test`
+    ),
+  save: (connection, defaultChanges) => {
+    const selected = connection.model_configurations.filter(
+      (model) => model.is_visible
+    );
+    return fetch(DECISION_PROVIDER_URL, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...decisionConnection(connection),
+        selected_model_names: selected.map((model) => model.name),
+        custom_display_names: Object.fromEntries(
+          selected.map((model) => [
+            model.name,
+            model.custom_display_name ?? null,
+          ])
+        ),
+        default_changes: defaultChanges,
+      }),
+    });
+  },
+};
+
 export interface SubmitProviderParams<
   T extends BaseLLMFormValues = BaseLLMFormValues,
 > {
+  /** Translator for the `admin.languageModels.modals` namespace. */
+  t: LlmModalsTranslator;
   providerName: string;
   values: T;
   initialValues: T;
@@ -112,9 +219,13 @@ export interface SubmitProviderParams<
   onSuccess?: () => void | Promise<void>;
   /** Analytics source for tracking. @default LLMProviderConfiguredSource.ADMIN_PAGE */
   analyticsSource?: LLMProviderConfiguredSource;
+  /** Other endpoints to test and save through. @default the provider
+   *  endpoints. */
+  requests?: ProviderRequests;
 }
 
 export async function submitProvider<T extends BaseLLMFormValues>({
+  t,
   providerName,
   values,
   initialValues,
@@ -126,10 +237,19 @@ export async function submitProvider<T extends BaseLLMFormValues>({
   onClose,
   onSuccess,
   analyticsSource = LLMProviderConfiguredSource.ADMIN_PAGE,
+  requests,
 }: SubmitProviderParams<T>): Promise<void> {
   setSubmitting(true);
 
-  const { test_model_name, api_key, name: rawName, ...rest } = values;
+  const {
+    test_model_name,
+    api_key,
+    api_secret,
+    name: rawName,
+    image_model_changes: imageModelChanges,
+    default_changes: defaultChanges,
+    ...rest
+  } = values;
   const testModelName =
     test_model_name ||
     values.model_configurations.find((m) => m.is_visible)?.name ||
@@ -162,32 +282,65 @@ export async function submitProvider<T extends BaseLLMFormValues>({
     !!existingLlmProvider &&
     api_key === (initialValues.api_key as string | undefined);
   const apiKeyForRequest = apiKeyUnchanged ? undefined : api_key;
+  // A second credential (Zoom) follows the same rules as the key. Providers
+  // without one leave it out.
+  const apiSecretUnchanged =
+    api_secret === undefined ||
+    (!!existingLlmProvider && api_secret === initialValues.api_secret);
+  const apiSecretForRequest = apiSecretUnchanged ? undefined : api_secret;
 
   const finalValues = {
     ...rest,
-    ...(nameForRequest !== undefined ? { name: nameForRequest } : {}),
+    name: nameForRequest,
     api_base: normalizedApiBase,
-    ...(apiKeyForRequest !== undefined ? { api_key: apiKeyForRequest } : {}),
+    api_key: apiKeyForRequest,
     api_key_changed: apiKeyForRequest !== undefined,
+    ...(api_secret !== undefined && {
+      api_secret: apiSecretForRequest,
+      api_secret_changed: apiSecretForRequest !== undefined,
+    }),
     custom_config_changed: customConfigChanged,
+  };
+  const connection: ProviderConnectionRequest = {
+    provider: providerName,
+    id: existingLlmProvider?.id,
+    name: nameForRequest,
+    api_key: apiKeyForRequest,
+    api_key_changed: apiKeyForRequest !== undefined,
+    ...(api_secret !== undefined && {
+      api_secret: apiSecretForRequest,
+      api_secret_changed: apiSecretForRequest !== undefined,
+    }),
+    api_base: normalizedApiBase,
+    model_configurations: values.model_configurations,
   };
 
   // Skip test on updates where api_key is absent (credentials not changing)
+  // A provider kept only for image models has no chat model to test with.
   if (
-    (!existingLlmProvider || apiKeyForRequest !== undefined) &&
+    testModelName !== "" &&
+    (!existingLlmProvider ||
+      apiKeyForRequest !== undefined ||
+      apiSecretForRequest !== undefined) &&
     !isEqual(finalValues, initialValues)
   ) {
     setStatus({ isTesting: true });
 
-    const testResult = await submitLlmTestRequest(
-      {
-        provider: providerName,
-        ...finalValues,
-        model: testModelName,
-        id: existingLlmProvider?.id,
-      },
-      "An error occurred while testing the provider."
-    );
+    const testResult = requests
+      ? await requests.test(
+          connection,
+          testModelName,
+          t("toasts.testProviderFailed")
+        )
+      : await submitLlmTestRequest(
+          {
+            provider: providerName,
+            ...finalValues,
+            model: testModelName,
+            id: existingLlmProvider?.id,
+          },
+          t("toasts.testProviderFailed")
+        );
     setStatus({ isTesting: false });
 
     if (!testResult.ok) {
@@ -198,54 +351,53 @@ export async function submitProvider<T extends BaseLLMFormValues>({
   }
 
   // ── Create/update provider ──────────────────────────────────────────
-  const response = await fetch(
-    `${SWR_KEYS.adminLlmProviders}${
-      existingLlmProvider ? "" : "?is_creation=true"
-    }`,
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: providerName,
-        ...finalValues,
-        id: existingLlmProvider?.id,
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    const errorMsg = (await response.json()).detail;
-    const fullErrorMsg = existingLlmProvider
-      ? `Failed to update provider: ${errorMsg}`
-      : `Failed to enable provider: ${errorMsg}`;
-    toast.error(fullErrorMsg);
+  // One request: the provider, its image models and the defaults it moves
+  // save in one transaction, or not at all.
+  // The backend makes it the chat default only if it can serve chat.
+  const chatDefaultCandidate =
+    shouldMarkAsDefault && testModelName !== "" ? testModelName : undefined;
+  // A request that never gets a response (e.g. offline) fails like a
+  // rejected save, so the modal does not hang in its saving state.
+  let response: Response;
+  try {
+    response = requests
+      ? await requests.save(connection, defaultChanges ?? {})
+      : await fetch(
+          `${SWR_KEYS.adminLlmProviders}${
+            existingLlmProvider ? "" : "?is_creation=true"
+          }`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              provider: providerName,
+              ...finalValues,
+              id: existingLlmProvider?.id,
+              default_changes: defaultChanges ?? {},
+              chat_default_candidate: chatDefaultCandidate,
+              image_models: imageModelsRequest(imageModelChanges),
+            }),
+          }
+        );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    toast.error(
+      existingLlmProvider
+        ? t("toasts.providerUpdateFailed", { message })
+        : t("toasts.providerEnableFailed", { message })
+    );
     setSubmitting(false);
     return;
   }
 
-  // ── Set as default ──────────────────────────────────────────────────
-  if (shouldMarkAsDefault && testModelName) {
-    try {
-      const newLlmProvider = await response.json();
-      if (newLlmProvider?.id != null) {
-        const setDefaultResponse = await fetch("/api/admin/llm/default", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            provider_id: newLlmProvider.id,
-            model_name: testModelName,
-          }),
-        });
-        if (!setDefaultResponse.ok) {
-          const err = await setDefaultResponse.json().catch(() => ({}));
-          toast.error(err?.detail ?? "Failed to set provider as default");
-          setSubmitting(false);
-          return;
-        }
-      }
-    } catch {
-      toast.error("Failed to set new provider as default");
-    }
+  if (!response.ok) {
+    const errorMsg = (await response.json().catch(() => ({}))).detail;
+    const fullErrorMsg = existingLlmProvider
+      ? t("toasts.providerUpdateFailed", { message: errorMsg })
+      : t("toasts.providerEnableFailed", { message: errorMsg });
+    toast.error(fullErrorMsg);
+    setSubmitting(false);
+    return;
   }
 
   // ── Post-success ────────────────────────────────────────────────────

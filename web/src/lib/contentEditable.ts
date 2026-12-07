@@ -30,6 +30,52 @@ export function setCursorBeforeNode(node: Node): void {
   selection.addRange(range);
 }
 
+// Stands in for an atomic tile, so a tile's text never reads as typed text.
+const TILE_PLACEHOLDER = "\uFFFC";
+
+/** Text split at the caret: `before` ends at the caret, `after` starts there. */
+export interface CaretText {
+  before: string;
+  after: string;
+}
+
+/** The plain text of `element` split at the caret, with each rich tile as one
+ * placeholder character, or null without a caret inside it. `after` stops at
+ * the first whitespace after the caret. */
+export function getTextAroundCursor(element: HTMLElement): CaretText | null {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+  const { startContainer: node, startOffset: offset } = selection.getRangeAt(0);
+  if (!element.contains(node)) return null;
+  const read = (clipAtCaret: (range: Range) => void): string => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    clipAtCaret(range);
+    const container = document.createElement("div");
+    container.appendChild(range.cloneContents());
+    container
+      .querySelectorAll("[data-rich-tile]")
+      .forEach((tile) => tile.replaceWith(TILE_PLACEHOLDER));
+    return getTextContent(container);
+  };
+  // The caret's word usually ends inside its own text node, so `after` copies
+  // the rest of the input only when it does not.
+  const tail =
+    node.nodeType === Node.TEXT_NODE
+      ? (node.textContent ?? "").slice(offset)
+      : "";
+  const wordEnd = tail.search(/\s/);
+  let after = tail.slice(0, wordEnd);
+  if (wordEnd === -1) {
+    const rest = read((range) => range.setStart(node, offset));
+    after = rest.slice(0, rest.search(/\s|$/));
+  }
+  return {
+    before: read((range) => range.setEnd(node, offset)),
+    after,
+  };
+}
+
 // ─── Text Insertion ─────────────────────────────────────────────────────────
 
 export function insertTextAtCursor(element: HTMLElement, text: string): string {
@@ -88,6 +134,168 @@ export function insertNodeAtCursor(element: HTMLElement, node: Node): void {
   element.normalize();
 }
 
+// ─── Undo Snapshots ─────────────────────────────────────────────────────────
+
+/**
+ * Serialized editor state for the app-level undo/redo history. Selection
+ * endpoints are in "flat units" — one per text character, `<br>`, or atomic
+ * rich tile — so they survive the innerHTML round-trip.
+ */
+export interface EditableSnapshot {
+  html: string;
+  selStart: number;
+  selEnd: number;
+}
+
+function isAtomicNode(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  return el.tagName === "BR" || el.hasAttribute("data-rich-tile");
+}
+
+function unitLength(node: Node): number {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent?.length ?? 0;
+  if (isAtomicNode(node)) return 1;
+  let sum = 0;
+  node.childNodes.forEach((child) => {
+    sum += unitLength(child);
+  });
+  return sum;
+}
+
+function boundaryToFlatOffset(
+  root: HTMLElement,
+  container: Node,
+  offset: number
+): number {
+  const range = document.createRange();
+  range.selectNodeContents(root);
+  range.setEnd(container, offset);
+  return unitLength(range.cloneContents());
+}
+
+function resolveFlatOffset(
+  root: HTMLElement,
+  target: number
+): { node: Node; offset: number } {
+  let remaining = target;
+
+  function walk(parent: Node): { node: Node; offset: number } | null {
+    const children = parent.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      if (child.nodeType === Node.TEXT_NODE) {
+        const len = child.textContent?.length ?? 0;
+        if (remaining <= len) return { node: child, offset: remaining };
+        remaining -= len;
+      } else if (isAtomicNode(child)) {
+        if (remaining === 0) return { node: parent, offset: i };
+        remaining -= 1;
+        if (remaining === 0) return { node: parent, offset: i + 1 };
+      } else {
+        const found = walk(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  return walk(root) ?? { node: root, offset: root.childNodes.length };
+}
+
+export function captureSnapshot(element: HTMLElement): EditableSnapshot {
+  const end = unitLength(element);
+  let selStart = end;
+  let selEnd = end;
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount > 0) {
+    const range = sel.getRangeAt(0);
+    if (
+      element.contains(range.startContainer) &&
+      element.contains(range.endContainer)
+    ) {
+      selStart = boundaryToFlatOffset(
+        element,
+        range.startContainer,
+        range.startOffset
+      );
+      selEnd = boundaryToFlatOffset(
+        element,
+        range.endContainer,
+        range.endOffset
+      );
+    }
+  }
+  // Strip transient tile-highlight classes so a restore can't resurrect them.
+  const clone = element.cloneNode(true) as HTMLElement;
+  clone
+    .querySelectorAll(
+      ".rich-input-tile-selected, .rich-input-tile-in-selection"
+    )
+    .forEach((tile) => {
+      tile.classList.remove(
+        "rich-input-tile-selected",
+        "rich-input-tile-in-selection"
+      );
+    });
+  return { html: clone.innerHTML, selStart, selEnd };
+}
+
+/**
+ * `snapshot.html` must come from `captureSnapshot` of the same element,
+ * never from external input — the innerHTML write would be an XSS sink.
+ */
+export function restoreSnapshot(
+  element: HTMLElement,
+  snapshot: EditableSnapshot
+): void {
+  element.innerHTML = snapshot.html;
+  const sel = window.getSelection();
+  if (!sel) return;
+  const start = resolveFlatOffset(element, snapshot.selStart);
+  const end =
+    snapshot.selEnd === snapshot.selStart
+      ? start
+      : resolveFlatOffset(element, snapshot.selEnd);
+  const range = document.createRange();
+  range.setStart(start.node, start.offset);
+  range.setEnd(end.node, end.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+export function snapshotsEqual(
+  a: EditableSnapshot,
+  b: EditableSnapshot
+): boolean {
+  return (
+    a.html === b.html && a.selStart === b.selStart && a.selEnd === b.selEnd
+  );
+}
+
+export const MAX_UNDO_ENTRIES = 100;
+// Paste tiles can hold very large text; bound total retained snapshot HTML.
+export const MAX_UNDO_TOTAL_CHARS = 2_000_000;
+
+/** Append to an undo/redo stack, enforcing the entry and total-size caps. */
+export function pushBoundedSnapshot(
+  stack: EditableSnapshot[],
+  snapshot: EditableSnapshot
+): void {
+  stack.push(snapshot);
+  if (stack.length > MAX_UNDO_ENTRIES) stack.shift();
+  let total = 0;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    total += stack[i]!.html.length;
+    if (total > MAX_UNDO_TOTAL_CHARS) {
+      // Drop the entry that crossed the cap and everything older, but always
+      // retain the newest entry even if it alone exceeds the cap.
+      stack.splice(0, Math.min(i + 1, stack.length - 1));
+      break;
+    }
+  }
+}
+
 // ─── Text Content Extraction ────────────────────────────────────────────────
 
 const BLOCK_TAGS = new Set([
@@ -103,28 +311,46 @@ const BLOCK_TAGS = new Set([
   "H6",
 ]);
 
-export function getTextContent(element: HTMLElement): string {
-  const parts: string[] = [];
-  const nodes = Array.from(element.childNodes);
-  for (let i = 0; i < nodes.length; i++) {
-    const node = nodes[i]!;
-    if (node.nodeType === Node.TEXT_NODE) {
-      parts.push(node.textContent ?? "");
-    } else if (node.nodeType === Node.ELEMENT_NODE) {
-      const el = node as HTMLElement;
-      if (el.hasAttribute("data-rich-tile")) {
-        parts.push(el.getAttribute("data-text") ?? "");
-      } else if (el.tagName === "BR") {
-        parts.push("\n");
-      } else {
-        if (i > 0 && BLOCK_TAGS.has(el.tagName)) {
-          parts.push("\n");
+/** A rich tile and where its text starts in the input's text. */
+export interface TextTile {
+  tile: HTMLElement;
+  index: number;
+}
+
+/** The input's text, where each rich tile reads as its `data-text`, and the
+ * tiles in text order. */
+export function readContent(element: HTMLElement): {
+  text: string;
+  tiles: TextTile[];
+} {
+  let text = "";
+  const tiles: TextTile[] = [];
+  function walk(parent: HTMLElement) {
+    const nodes = parent.childNodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      if (node.nodeType === Node.TEXT_NODE) {
+        text += node.textContent ?? "";
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as HTMLElement;
+        if (el.hasAttribute("data-rich-tile")) {
+          tiles.push({ tile: el, index: text.length });
+          text += el.getAttribute("data-text") ?? "";
+        } else if (el.tagName === "BR") {
+          text += "\n";
+        } else {
+          if (i > 0 && BLOCK_TAGS.has(el.tagName)) text += "\n";
+          walk(el);
         }
-        parts.push(getTextContent(el));
       }
     }
   }
-  return parts.join("");
+  walk(element);
+  return { text, tiles };
+}
+
+export function getTextContent(element: HTMLElement): string {
+  return readContent(element).text;
 }
 
 /**
@@ -150,41 +376,44 @@ export function stripLeadingBr(el: HTMLElement): boolean {
 // ─── Token Deletion (rich-tile insertion) ───────────────────────────────────
 
 /**
- * Delete `token` immediately before the collapsed cursor, but only after
- * verifying the characters to remove equal it (else bail + restore the caret).
- * Returns whether the token was removed.
+ * Delete `token` around the collapsed cursor: `token.before` ends at the caret
+ * and `token.after` starts there. Verifies that the characters to remove equal
+ * it first, else bails and restores the caret. Returns whether it was removed.
  */
-export function deleteTokenBeforeCursor(
+export function deleteTokenAtCursor(
   el: HTMLElement,
-  token: string
+  token: CaretText
 ): boolean {
-  const n = token.length;
-  if (n <= 0) return false;
+  if (!token.before) return false;
+  const text = token.before + token.after;
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return false;
   const range = sel.getRangeAt(0);
   if (!range.collapsed || !el.contains(range.startContainer)) return false;
 
   const { startContainer, startOffset } = range;
+  const start = startOffset - token.before.length;
 
   // Fast path: the token lives entirely within the caret's text node.
   if (
     startContainer.nodeType === Node.TEXT_NODE &&
-    startOffset >= n &&
-    startContainer.textContent?.slice(startOffset - n, startOffset) === token
+    start >= 0 &&
+    startContainer.textContent?.slice(start, start + text.length) === text
   ) {
-    range.setStart(startContainer, startOffset - n);
+    range.setStart(startContainer, start);
+    range.setEnd(startContainer, start + text.length);
     range.deleteContents();
     sel.removeAllRanges();
     sel.addRange(range);
     return true;
   }
 
-  // Fallback for node-spanning tokens; modify is absent in jsdom.
+  // Fallback for node-spanning tokens; modify is absent in jsdom. Steps count
+  // code points, not UTF-16 units.
   if (typeof sel.modify !== "function") return false;
-  const steps = Array.from(token).length; // code points, not UTF-16 units
-  for (let i = 0; i < steps; i++) sel.modify("extend", "backward", "character");
-  if (sel.toString() === token) {
+  for (const _ of token.after) sel.modify("move", "forward", "character");
+  for (const _ of text) sel.modify("extend", "backward", "character");
+  if (sel.toString() === text) {
     sel.deleteFromDocument();
     return true;
   }

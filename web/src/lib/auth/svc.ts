@@ -1,8 +1,17 @@
 import { NEXT_PUBLIC_CLOUD_ENABLED } from "@/lib/constants";
-import { AuthType, AuthTypeMetadata } from "@/lib/auth/types";
+import {
+  AuthTypeMetadata,
+  type MagicLinkRedeemed,
+  type SSOProviderType,
+} from "@/lib/auth/types";
+import {
+  type ErrorResponseBody,
+  FetchError,
+  parseErrorDetail,
+} from "@/lib/fetcher";
 
 interface AuthTypeAPIResponse {
-  auth_type: string;
+  multi_tenant: boolean;
   requires_verification: boolean;
   anonymous_user_enabled: boolean | null;
   password_min_length: number;
@@ -13,6 +22,14 @@ interface AuthTypeAPIResponse {
   password_require_special_char: boolean;
   has_users: boolean;
   oauth_enabled: boolean;
+  password_auth_enabled?: boolean;
+  magic_link_enabled?: boolean;
+  sso_providers?: {
+    name: string;
+    display_name: string;
+    provider_type: SSOProviderType;
+    authorize_url: string;
+  }[];
 }
 
 export async function fetchAuthTypeMetadata(
@@ -24,12 +41,9 @@ export async function fetchAuthTypeMetadata(
     throw new Error("Failed to fetch auth type metadata");
   }
   const data: AuthTypeAPIResponse = await res.json();
-  const authType = NEXT_PUBLIC_CLOUD_ENABLED
-    ? AuthType.CLOUD
-    : (data.auth_type as AuthType);
+  const multiTenant = NEXT_PUBLIC_CLOUD_ENABLED ? true : data.multi_tenant;
   return {
-    authType,
-    autoRedirect: authType === AuthType.OIDC || authType === AuthType.SAML,
+    multiTenant,
     requiresVerification: data.requires_verification,
     anonymousUserEnabled: data.anonymous_user_enabled,
     passwordMinLength: data.password_min_length,
@@ -40,6 +54,14 @@ export async function fetchAuthTypeMetadata(
     passwordRequireSpecialChar: data.password_require_special_char,
     hasUsers: data.has_users,
     oauthEnabled: data.oauth_enabled,
+    passwordAuthEnabled: data.password_auth_enabled ?? true,
+    magicLinkEnabled: data.magic_link_enabled ?? false,
+    ssoProviders: (data.sso_providers ?? []).map((provider) => ({
+      name: provider.name,
+      displayName: provider.display_name,
+      providerType: provider.provider_type,
+      authorizeUrl: provider.authorize_url,
+    })),
   };
 }
 
@@ -51,7 +73,7 @@ export async function forgotPassword(email: string): Promise<void> {
   });
 
   if (!response.ok) {
-    const error = await response.json().catch((e) => {
+    const error: ErrorResponseBody = await response.json().catch((e) => {
       console.warn("forgotPassword: failed to parse error response", e);
       return {};
     });
@@ -93,7 +115,7 @@ export async function requestEmailVerification(email: string): Promise<void> {
   });
 
   if (!response.ok) {
-    const error = await response.json().catch((e) => {
+    const error: ErrorResponseBody = await response.json().catch((e) => {
       console.warn(
         "requestEmailVerification: failed to parse error response",
         e
@@ -131,7 +153,7 @@ export async function verifyCaptchaForOAuth(token: string): Promise<void> {
   });
 
   if (!response.ok) {
-    const body = await response.json().catch((e) => {
+    const body: ErrorResponseBody = await response.json().catch((e) => {
       console.warn("verifyCaptchaForOAuth: failed to parse error response", e);
       return {};
     });
@@ -156,10 +178,63 @@ export async function impersonateUser(
   });
 
   if (!response.ok) {
-    const error = await response.json().catch((e) => {
+    const error: ErrorResponseBody = await response.json().catch((e) => {
       console.warn("impersonateUser: failed to parse error response", e);
       return {};
     });
     throw new Error(error?.detail || "Failed to impersonate user");
   }
+}
+
+export interface MagicLinkRequestOptions {
+  /** Where to land after the link is redeemed. The backend keeps only same-site paths. */
+  nextUrl?: string | null;
+  /** Playground: the person chose "start a new team". */
+  startNewTeam?: boolean;
+}
+
+/**
+ * Ask the backend to email a one-time sign-in link to `email`. Throws a
+ * `FetchError` whose message is the backend's `detail`: a `MagicLinkRefusal`
+ * code or a sentence.
+ */
+export async function requestMagicLink(
+  email: string,
+  { nextUrl = null, startNewTeam = false }: MagicLinkRequestOptions = {}
+): Promise<void> {
+  const response = await fetch("/api/auth/magic-link/request", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email,
+      next_url: nextUrl,
+      start_new_team: startNewTeam,
+    }),
+  });
+  if (!response.ok) {
+    const detail = await parseErrorDetail(response, "Request failed");
+    throw new FetchError(detail, response.status, { detail });
+  }
+}
+
+/**
+ * Redeem the token from an emailed link. The token works once. Pass `email`
+ * when the backend asked for it (`confirm_email`). Throws a
+ * `FetchError` whose message is the backend's `detail`: an error code such as
+ * `MAGIC_LINK_INVALID` or a `PLAYGROUND_*` refusal, or a sentence.
+ */
+export async function redeemMagicLink(
+  token: string,
+  email?: string
+): Promise<MagicLinkRedeemed> {
+  const response = await fetch("/api/auth/magic-link/redeem", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(email === undefined ? { token } : { token, email }),
+  });
+  if (!response.ok) {
+    const detail = await parseErrorDetail(response, "Request failed");
+    throw new FetchError(detail, response.status, { detail });
+  }
+  return response.json();
 }

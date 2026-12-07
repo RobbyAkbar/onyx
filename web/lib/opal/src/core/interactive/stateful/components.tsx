@@ -5,6 +5,7 @@ import { Slot } from "@radix-ui/react-slot";
 import { cn } from "@opal/utils";
 import { guardPortalClick } from "@opal/core/interactive/utils";
 import type { ButtonType, WithoutStyles } from "@opal/types";
+import { useAncestorDims } from "@opal/core/disabled/context";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -14,11 +15,11 @@ type InteractiveStatefulVariant =
   | "select-light"
   | "select-heavy"
   | "select-card"
-  | "select-tinted"
   | "select-input"
   | "select-filter"
   | "sidebar-heavy"
   | "sidebar-light";
+type InteractiveStatefulProminence = "primary" | "secondary" | "tertiary";
 type InteractiveStatefulState = "empty" | "filled" | "selected";
 type InteractiveStatefulInteraction = "rest" | "hover" | "active";
 
@@ -36,15 +37,29 @@ interface InteractiveStatefulProps extends WithoutStyles<
    * - `"select-light"` — transparent selected background (for inline toggles)
    * - `"select-heavy"` — tinted selected background (for list rows, model pickers)
    * - `"select-card"` — like select-heavy but filled state has a visible background (for cards/larger surfaces)
-   * - `"select-tinted"` — like select-heavy but with a tinted rest background
-   * - `"select-input"` — rests at neutral-00 (matches input bar), hover/open shows neutral-03 + border-01
-   * - `"select-filter"` — like select-tinted for empty/filled; selected state uses inverted tint backgrounds and inverted text (for filter buttons)
+   * - `"select-input"` — rests at neutral-00 (matches input bar), hover/active shows neutral-03
+   * - `"select-filter"` — empty/filled rest on tint-01; selected state uses inverted tint backgrounds and inverted text (for filter buttons)
    * - `"sidebar-heavy"` — sidebar navigation items: muted when unselected (text-03/text-02), bold when selected (text-04/text-03)
    * - `"sidebar-light"` — sidebar navigation items: uniformly muted across all states (text-02/text-02)
    *
    * @default "select-heavy"
    */
   variant?: InteractiveStatefulVariant;
+
+  /**
+   * Surface intensity at rest. Only the `select-heavy` family defines
+   * prominence cells; other variants have a single look and ignore it.
+   *
+   * - `"primary"` — rests on `background-tint-00`
+   * - `"secondary"` — rests on `background-tint-01`
+   * - `"tertiary"` — transparent at rest
+   *
+   * Prominence affects only the at-rest empty/filled backgrounds: hover,
+   * active, selected and disabled cells stay the variant's own.
+   *
+   * @default "tertiary"
+   */
+  prominence?: InteractiveStatefulProminence;
 
   /**
    * The current value state of this element.
@@ -91,6 +106,14 @@ interface InteractiveStatefulProps extends WithoutStyles<
   target?: string;
 
   /**
+   * Keeps the resting colours but drops the hover, focus and pressed states,
+   * for a surface that is not clickable right now (e.g. an open card that a
+   * click only folds while closed). Children stay fully interactive, unlike
+   * the HTML `inert` attribute.
+   */
+  passive?: boolean;
+
+  /**
    * Applies variant-specific disabled colors and suppresses clicks.
    */
   disabled?: boolean;
@@ -112,6 +135,7 @@ interface InteractiveStatefulProps extends WithoutStyles<
 function InteractiveStateful({
   ref,
   variant = "select-heavy",
+  prominence = "tertiary",
   state = "empty",
   interaction = "rest",
   group,
@@ -119,23 +143,28 @@ function InteractiveStateful({
   href,
   target,
   disabled,
+  passive,
   ...props
 }: InteractiveStatefulProps) {
+  const ancestorDims = useAncestorDims();
   const isDisabled = !!disabled;
 
   // onClick/href are always passed directly — Stateful is the outermost Slot,
   // so Radix Slot-injected handlers don't bypass this guard.
   const classes = cn(
     "interactive",
-    !props.onClick && !href && !type && "cursor-default! select-auto!",
+    (passive || (!props.onClick && !href && !type)) &&
+      "cursor-default! select-auto!",
     group
   );
 
   const dataAttrs = {
     "data-interactive-variant": variant,
+    "data-interactive-prominence": prominence,
     "data-interactive-state": state,
+    "data-passive": passive ? "true" : undefined,
     "data-interaction": interaction !== "rest" ? interaction : undefined,
-    "data-disabled": isDisabled ? "true" : undefined,
+    "data-disabled": isDisabled && !ancestorDims ? "true" : undefined,
     "aria-disabled": isDisabled || undefined,
   };
 
@@ -171,6 +200,7 @@ export {
   InteractiveStateful,
   type InteractiveStatefulProps,
   type InteractiveStatefulVariant,
+  type InteractiveStatefulProminence,
   type InteractiveStatefulState,
   type InteractiveStatefulInteraction,
 };

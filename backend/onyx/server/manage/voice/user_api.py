@@ -1,32 +1,39 @@
+import asyncio
 import json
 import secrets
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter
-from fastapi import Depends
-from fastapi import File
-from fastapi import UploadFile
+from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from onyx.auth.permissions import require_permission
-from onyx.db.engine.sql_engine import get_session
-from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.engine.sql_engine import get_session, get_session_with_current_tenant
 from onyx.db.enums import Permission
 from onyx.db.models import User
-from onyx.db.voice import fetch_default_stt_provider
-from onyx.db.voice import fetch_default_tts_provider
-from onyx.db.voice import update_user_voice_settings
+from onyx.db.user_preferences import (
+    fetch_user_preferences,
+    upsert_user_preferences__no_commit,
+)
+from onyx.db.voice import (
+    fetch_default_stt_provider,
+    fetch_default_tts_provider,
+)
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.redis.redis_pool import store_ws_token
-from onyx.redis.redis_pool import WsTokenRateLimitExceeded
+from onyx.redis.redis_pool import (
+    VoiceSessionLimitExceeded,
+    WsTokenRateLimitExceeded,
+    acquire_voice_session,
+    release_voice_session,
+    store_ws_token,
+)
 from onyx.server.manage.models import VoiceSettingsUpdateRequest
 from onyx.server.manage.voice.text_utils import strip_markdown_for_tts
 from onyx.utils.logger import setup_logger
 from onyx.voice.factory import get_voice_provider
+from onyx.voice.interface import VoiceProviderInterface, default_voice_from_config
 
 logger = setup_logger()
 
@@ -45,33 +52,68 @@ class VoiceStatusResponse(BaseModel):
 
 @router.get("/status")
 def get_voice_status(
-    _: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> VoiceStatusResponse:
-    """Check whether STT and TTS providers are configured and ready."""
-    stt_provider = fetch_default_stt_provider(db_session)
-    tts_provider = fetch_default_tts_provider(db_session)
+    """Check whether STT and TTS providers are configured and ready for the user."""
+    stt_provider = fetch_default_stt_provider(db_session, user)
+    tts_provider = fetch_default_tts_provider(db_session, user)
     return VoiceStatusResponse(
-        stt_enabled=stt_provider is not None and stt_provider.api_key is not None,
-        tts_enabled=tts_provider is not None and tts_provider.api_key is not None,
+        stt_enabled=stt_provider is not None
+        and stt_provider.provider.api_key is not None,
+        tts_enabled=tts_provider is not None
+        and tts_provider.provider.api_key is not None,
     )
+
+
+async def _transcribe_with_provider(
+    provider: VoiceProviderInterface,
+    user_id: str,
+    audio_data: bytes,
+    audio_format: str,
+) -> str:
+    """Transcribe one upload under the provider's session policy, if it has one.
+
+    A constrained provider opens a live session for every call, so a REST
+    upload uses the same admission and duration limits as a WebSocket session.
+    """
+    policy = provider.session_policy()
+    if policy is None:
+        return await provider.transcribe(audio_data, audio_format)
+
+    try:
+        session_member_id = await acquire_voice_session(policy=policy, user_id=user_id)
+    except VoiceSessionLimitExceeded as e:
+        raise OnyxError(OnyxErrorCode.RATE_LIMITED, str(e))
+    try:
+        # A cancelled transcribe still tears down its session, so the handler
+        # budget is the cap minus the provider's teardown budget.
+        async with asyncio.timeout(policy.handler_seconds):
+            return await provider.transcribe(audio_data, audio_format)
+    finally:
+        try:
+            await release_voice_session(
+                policy=policy, user_id=user_id, session_member_id=session_member_id
+            )
+        except Exception:
+            logger.warning("Transcribe: failed to release session slot", exc_info=True)
 
 
 @router.post("/transcribe")
 async def transcribe_audio(
     audio: UploadFile = File(...),
-    _: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> dict[str, str]:
     """Transcribe audio to text using the default STT provider."""
-    provider_db = fetch_default_stt_provider(db_session)
+    provider_db = fetch_default_stt_provider(db_session, user)
     if provider_db is None:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
             "No speech-to-text provider configured. Please contact your administrator.",
         )
 
-    if not provider_db.api_key:
+    if not provider_db.provider.api_key:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
             "Voice provider API key not configured.",
@@ -95,13 +137,25 @@ async def transcribe_audio(
     audio_format = filename.rsplit(".", 1)[-1] if "." in filename else "webm"
 
     try:
-        provider = get_voice_provider(provider_db)
+        provider = get_voice_provider(
+            provider_db.provider, stt_model=provider_db.model_name
+        )
     except ValueError as exc:
         raise OnyxError(OnyxErrorCode.INTERNAL_ERROR, str(exc)) from exc
 
     try:
-        text = await provider.transcribe(audio_data, audio_format)
+        text = await _transcribe_with_provider(
+            provider=provider,
+            user_id=str(user.id),
+            audio_data=audio_data,
+            audio_format=audio_format,
+        )
         return {"text": text}
+    except OnyxError:
+        raise
+    except ValueError as exc:
+        # Providers reject audio formats they cannot transcribe.
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(exc)) from exc
     except NotImplementedError as exc:
         raise OnyxError(
             OnyxErrorCode.NOT_IMPLEMENTED,
@@ -162,7 +216,7 @@ async def synthesize_speech(
     # Use short-lived session to fetch provider config, then release connection
     # before starting the long-running streaming response
     with get_session_with_current_tenant() as db_session:
-        provider_db = fetch_default_tts_provider(db_session)
+        provider_db = fetch_default_tts_provider(db_session, user)
         if provider_db is None:
             logger.error("No TTS provider configured")
             raise OnyxError(
@@ -170,7 +224,7 @@ async def synthesize_speech(
                 "No text-to-speech provider configured. Please contact your administrator.",
             )
 
-        if not provider_db.api_key:
+        if not provider_db.provider.api_key:
             logger.error("TTS provider has no API key")
             raise OnyxError(
                 OnyxErrorCode.VALIDATION_ERROR,
@@ -178,16 +232,14 @@ async def synthesize_speech(
             )
 
         # Use request voice or provider default
-        final_voice = voice or provider_db.default_voice
+        final_voice = voice or default_voice_from_config(
+            provider_db.provider.voice_config
+        )
         # Use explicit None checks to avoid falsy float issues (0.0 would be skipped with `or`)
         final_speed = (
             speed
             if speed is not None
-            else (
-                user.voice_playback_speed
-                if user.voice_playback_speed is not None
-                else 1.0
-            )
+            else fetch_user_preferences(user, db_session).voice_playback_speed
         )
 
         logger.info(
@@ -198,7 +250,9 @@ async def synthesize_speech(
         )
 
         try:
-            provider = get_voice_provider(provider_db)
+            provider = get_voice_provider(
+                provider_db.provider, tts_model=provider_db.model_name
+            )
         except ValueError as exc:
             logger.error("Failed to get voice provider: %s", exc)
             raise OnyxError(OnyxErrorCode.INTERNAL_ERROR, str(exc)) from exc
@@ -244,12 +298,10 @@ def update_voice_settings(
     db_session: Session = Depends(get_session),
 ) -> dict[str, str]:
     """Update user's voice settings."""
-    update_user_voice_settings(
-        db_session=db_session,
-        user_id=user.id,
-        auto_send=request.auto_send,
-        auto_playback=request.auto_playback,
-        playback_speed=request.playback_speed,
+    upsert_user_preferences__no_commit(
+        db_session,
+        user.id,
+        **request.model_dump(by_alias=True, exclude_none=True),
     )
     db_session.commit()
     return {"status": "ok"}

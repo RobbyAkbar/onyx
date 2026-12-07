@@ -1,136 +1,173 @@
 import csv
 import io
-import re
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
-from typing import cast
+from datetime import datetime, timedelta, timezone
+from typing import Any, cast
+from urllib.parse import quote, urlencode
 from uuid import UUID
 
 import jwt
-from email_validator import EmailNotValidError
-from email_validator import EmailUndeliverableError
-from email_validator import validate_email
-from fastapi import APIRouter
-from fastapi import Body
-from fastapi import Depends
-from fastapi import HTTPException
-from fastapi import Query
-from fastapi import Request
+from email_validator import EmailNotValidError, EmailUndeliverableError, validate_email
+from fastapi import APIRouter, Body, Depends, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from sqlalchemy import select
+from pydantic import BaseModel, field_validator
 from sqlalchemy.orm import Session
 
 from onyx.auth.anonymous_user import fetch_anonymous_user_info
 from onyx.auth.email_utils import send_user_email_invite
-from onyx.auth.invited_users import get_invited_users
-from onyx.auth.invited_users import remove_user_from_invited_users
-from onyx.auth.invited_users import write_invited_users
-from onyx.auth.permissions import get_effective_permissions
-from onyx.auth.permissions import require_permission
-from onyx.auth.schemas import UserRole
-from onyx.auth.users import anonymous_user_enabled
-from onyx.auth.users import current_curator_or_admin_user
-from onyx.auth.users import enforce_seat_limit_locked
-from onyx.auth.users import optional_user
-from onyx.auth.users import scope_exempt
-from onyx.configs.app_configs import AUTH_BACKEND
-from onyx.configs.app_configs import AUTH_TYPE
-from onyx.configs.app_configs import AuthBackend
-from onyx.configs.app_configs import DEV_MODE
-from onyx.configs.app_configs import EMAIL_CONFIGURED
-from onyx.configs.app_configs import ENABLE_EMAIL_INVITES
-from onyx.configs.app_configs import NUM_FREE_TRIAL_USER_INVITES
-from onyx.configs.app_configs import REDIS_AUTH_KEY_PREFIX
-from onyx.configs.app_configs import SESSION_EXPIRE_TIME_SECONDS
-from onyx.configs.app_configs import USER_AUTH_SECRET
-from onyx.configs.constants import FASTAPI_USERS_AUTH_COOKIE_NAME
-from onyx.configs.constants import PUBLIC_API_TAGS
+from onyx.auth.invited_users import (
+    get_invited_users,
+    remove_user_from_invited_users,
+    write_invited_users,
+)
+from onyx.auth.permissions import (
+    get_effective_permissions,
+    has_global_permission,
+    require_permission,
+)
+from onyx.auth.scoped_permissions import get_scoped_groups
+from onyx.auth.session_tokens import (
+    SessionRejection,
+    build_session_rejection_error,
+    classify_session_token_value,
+    clear_unrecognized_session_cookie,
+)
+from onyx.auth.users import (
+    anonymous_user_enabled,
+    enforce_seat_limit_locked,
+    get_anonymous_user,
+    optional_user,
+    scope_exempt,
+)
+from onyx.cache.factory import get_cache_backend
+from onyx.configs.app_configs import (
+    AUTH_BACKEND,
+    DEV_MODE,
+    EMAIL_CONFIGURED,
+    ENABLE_EMAIL_INVITES,
+    INTEGRATION_TESTS_MODE,
+    NUM_FREE_TRIAL_USER_INVITES,
+    REDIS_AUTH_KEY_PREFIX,
+    SESSION_EXPIRE_TIME_SECONDS,
+    USER_AUTH_SECRET,
+    WEB_DOMAIN,
+    AuthBackend,
+)
+from onyx.configs.constants import (
+    APPEARANCE_COOKIE_NAME,
+    FASTAPI_USERS_AUTH_COOKIE_NAME,
+    NEXT_LOCALE_COOKIE_NAME,
+    PUBLIC_API_TAGS,
+    FileOrigin,
+)
 from onyx.db.api_key import is_api_key_email_address
 from onyx.db.auth import get_live_users_count
-from onyx.db.engine.sql_engine import get_session
-from onyx.db.engine.sql_engine import get_session_with_shared_schema
-from onyx.db.enums import AccountType
-from onyx.db.enums import Permission
-from onyx.db.enums import UserFileStatus
+from onyx.db.engine.sql_engine import get_session, get_session_with_shared_schema
+from onyx.db.enums import AccountType, Permission
+from onyx.db.file_record import get_filerecord_by_file_id_optional
 from onyx.db.models import User
-from onyx.db.models import UserFile
-from onyx.db.tenant_invite_counter import release_trial_invites
-from onyx.db.tenant_invite_counter import reserve_trial_invites
-from onyx.db.user_preferences import activate_user
-from onyx.db.user_preferences import deactivate_user
-from onyx.db.user_preferences import get_all_user_assistant_specific_configs
-from onyx.db.user_preferences import get_latest_access_token_for_user
-from onyx.db.user_preferences import get_memories_for_user
-from onyx.db.user_preferences import update_assistant_preferences
-from onyx.db.user_preferences import update_user_assistant_visibility
-from onyx.db.user_preferences import update_user_auto_scroll
-from onyx.db.user_preferences import update_user_chat_background
-from onyx.db.user_preferences import update_user_default_app_mode
-from onyx.db.user_preferences import update_user_default_model
-from onyx.db.user_preferences import update_user_language
-from onyx.db.user_preferences import update_user_paste_as_tile
-from onyx.db.user_preferences import update_user_personalization
-from onyx.db.user_preferences import update_user_pinned_assistants
-from onyx.db.user_preferences import update_user_role
-from onyx.db.user_preferences import update_user_shortcut_enabled
-from onyx.db.user_preferences import update_user_temperature_override_enabled
-from onyx.db.user_preferences import update_user_theme_preference
-from onyx.db.user_preferences import update_users_craft_enabled
-from onyx.db.users import batch_get_user_groups
-from onyx.db.users import delete_user_from_db
-from onyx.db.users import get_all_accepted_users
-from onyx.db.users import get_all_users
-from onyx.db.users import get_page_of_filtered_users
-from onyx.db.users import get_total_filtered_users_count
-from onyx.db.users import get_user_by_email
-from onyx.db.users import get_user_counts_by_role_and_status
-from onyx.db.users import validate_user_role_update
+from onyx.db.models import UserPreferences as UserPreferencesModel
+from onyx.db.pinned_personas import set_pinned_personas
+from onyx.db.skill import transfer_private_plugins__no_commit
+from onyx.db.tenant_invite_counter import release_trial_invites, reserve_trial_invites
+from onyx.db.user_file import fetch_recent_user_files
+from onyx.db.user_preferences import (
+    activate_user,
+    deactivate_user,
+    fetch_user_preferences,
+    get_all_user_assistant_specific_configs,
+    get_latest_access_token_for_user,
+    get_memories_for_user,
+    replace_user_memories__no_commit,
+    update_assistant_preferences,
+    upsert_user_preferences__no_commit,
+)
+from onyx.db.users import (
+    batch_get_last_active,
+    batch_get_user_groups,
+    delete_user_from_db,
+    fetch_scim_synced_user_ids,
+    fetch_user_by_id,
+    get_all_accepted_users,
+    get_all_users,
+    get_page_of_filtered_users,
+    get_total_filtered_users_count,
+    get_user_by_email,
+    get_user_counts_by_account_type_and_status,
+    replace_user_profile_image_file_id,
+    set_user_admin_access,
+    update_user_profile__no_commit,
+    user_is_admin,
+)
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
+from onyx.file_store.file_store import get_default_file_store
+from onyx.file_store.serving import (
+    INLINE_SAFE_IMAGE_MIME_TYPES,
+    RESPONSE_POLICY_VERSION,
+    resolve_inline_disposition,
+)
+from onyx.file_store.staging import delete_files_best_effort
 from onyx.key_value_store.factory import get_kv_store
+from onyx.llm.models import ReasoningEffort, parse_user_selectable_reasoning_effort
+
+# no-direct-redis: allow session store for AUTH_BACKEND=redis
 from onyx.redis.redis_pool import get_raw_redis_client
-from onyx.redis.redis_pool import get_redis_client
 from onyx.server.documents.models import PaginatedReturn
 from onyx.server.features.projects.models import UserFileSnapshot
-from onyx.server.manage.invite_rate_limit import enforce_invite_rate_limit
-from onyx.server.manage.invite_rate_limit import enforce_remove_invited_rate_limit
-from onyx.server.manage.models import AllUsersResponse
-from onyx.server.manage.models import AutoScrollRequest
-from onyx.server.manage.models import BulkInviteResponse
-from onyx.server.manage.models import ChatBackgroundRequest
-from onyx.server.manage.models import DefaultAppModeRequest
-from onyx.server.manage.models import EmailInviteStatus
-from onyx.server.manage.models import LanguageRequest
-from onyx.server.manage.models import MemoryItem
-from onyx.server.manage.models import PersonalizationUpdateRequest
-from onyx.server.manage.models import TenantInfo
-from onyx.server.manage.models import TenantSnapshot
-from onyx.server.manage.models import ThemePreferenceRequest
-from onyx.server.manage.models import UserByEmail
-from onyx.server.manage.models import UserCraftAccessUpdateRequest
-from onyx.server.manage.models import UserInfo
-from onyx.server.manage.models import UserPreferences
-from onyx.server.manage.models import UserRoleResponse
-from onyx.server.manage.models import UserRoleUpdateRequest
-from onyx.server.manage.models import UserSpecificAssistantPreference
-from onyx.server.manage.models import UserSpecificAssistantPreferences
-from onyx.server.models import FullUserSnapshot
-from onyx.server.models import InvitedUserSnapshot
-from onyx.server.models import MinimalUserSnapshot
-from onyx.server.models import UserGroupInfo
+from onyx.server.manage.invite_rate_limit import (
+    enforce_invite_rate_limit,
+    enforce_remove_invited_rate_limit,
+)
+from onyx.server.manage.models import (
+    AllUsersResponse,
+    AppearanceRequest,
+    AutoScrollRequest,
+    BulkInviteResponse,
+    ChatBackgroundRequest,
+    DefaultAppModeRequest,
+    EmailInviteStatus,
+    LanguageRequest,
+    MemoryItem,
+    PersonalizationUpdateRequest,
+    TenantInfo,
+    TenantSnapshot,
+    ThemePreferenceRequest,
+    TransferPrivatePluginsRequest,
+    TransferPrivatePluginsResponse,
+    UserAdminAccessUpdateRequest,
+    UserByEmail,
+    UserInfo,
+    UserPermissionsResponse,
+    UserProfileImageResponse,
+    UserSpecificAssistantPreference,
+    UserSpecificAssistantPreferences,
+)
+from onyx.server.manage.profile_image import (
+    MAX_PROFILE_IMAGE_UPLOAD_BYTES,
+    PROFILE_IMAGE_MIME_TYPE,
+    normalize_profile_image,
+)
+from onyx.server.models import (
+    FullUserSnapshot,
+    InvitedUserSnapshot,
+    MinimalUserSnapshot,
+    UserGroupInfo,
+)
 from onyx.server.security.store import get_security_settings
+from onyx.server.settings.store import resolve_user_language
 from onyx.server.usage_limits import is_tenant_on_trial_fn
 from onyx.server.utils import BasicAuthenticationError
-from onyx.utils.audit import actor_from_user
-from onyx.utils.audit import AuditAction
-from onyx.utils.audit import AuditOutcome
-from onyx.utils.audit import emit_audit_event
+from onyx.utils.audit import (
+    AuditAction,
+    AuditOutcome,
+    actor_from_user,
+    emit_audit_event,
+)
 from onyx.utils.csv_utils import sanitize_csv_cell
+from onyx.utils.file import read_upload_within_limit
 from onyx.utils.logger import setup_logger
-from onyx.utils.variable_functionality import fetch_ee_implementation_or_noop
 from onyx.utils.variable_functionality import (
+    fetch_ee_implementation_or_noop,
     fetch_versioned_implementation_with_fallback,
 )
 from shared_configs.configs import MULTI_TENANT
@@ -142,97 +179,41 @@ router = APIRouter()
 USERS_PAGE_SIZE = 10
 
 
-@router.patch("/manage/set-user-role", tags=PUBLIC_API_TAGS)
-def set_user_role(
-    user_role_update_request: UserRoleUpdateRequest,
+@router.patch("/manage/admin/users/admin-access", tags=PUBLIC_API_TAGS)
+def set_user_admin_access_endpoint(
+    admin_access_update_request: UserAdminAccessUpdateRequest,
     current_user: User = Depends(
         require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)
     ),
     db_session: Session = Depends(get_session),
 ) -> None:
-    user_to_update = get_user_by_email(
-        email=user_role_update_request.user_email, db_session=db_session
+    target = get_user_by_email(
+        email=admin_access_update_request.user_email, db_session=db_session
     )
-    if not user_to_update:
-        raise HTTPException(status_code=404, detail="User not found")
+    if not target:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found")
 
-    current_role = user_to_update.role
-    requested_role = user_role_update_request.new_role
-    if requested_role == current_role:
+    was_admin = user_is_admin(target)
+    if was_admin == admin_access_update_request.is_admin:
         return
 
-    # This will raise an exception if the role update is invalid
-    validate_user_role_update(
-        requested_role=requested_role,
-        current_account_type=user_to_update.account_type,
-        explicit_override=user_role_update_request.explicit_override,
+    set_user_admin_access(
+        db_session=db_session,
+        actor=current_user,
+        target=target,
+        is_admin=admin_access_update_request.is_admin,
     )
-
-    if user_to_update.id == current_user.id:
-        raise HTTPException(
-            status_code=400,
-            detail="An admin cannot demote themselves from admin role!",
-        )
-
-    if requested_role == UserRole.CURATOR:
-        # Remove all curator db relationships before changing role
-        fetch_ee_implementation_or_noop(
-            "onyx.db.user_group",
-            "remove_curator_status__no_commit",
-        )(db_session, user_to_update)
-
-    update_user_role(user_to_update, requested_role, db_session)
 
     emit_audit_event(
         AuditAction.USER_ROLE_CHANGE,
         AuditOutcome.SUCCESS,
         actor=actor_from_user(current_user),
         resource_type="user",
-        resource_id=str(user_to_update.id),
+        resource_id=str(target.id),
         extra={
-            "target_email": user_to_update.email,
-            "old_role": current_role.value,
-            "new_role": requested_role.value,
-        },
-    )
-
-
-@router.patch("/manage/admin/users/craft-enabled")
-def set_user_craft_access(
-    craft_access_update_request: UserCraftAccessUpdateRequest,
-    current_user: User = Depends(
-        require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)
-    ),
-    db_session: Session = Depends(get_session),
-) -> None:
-    users_to_update: list[User] = []
-    missing_emails: list[str] = []
-    for email in craft_access_update_request.user_emails:
-        target = get_user_by_email(email=email, db_session=db_session)
-        if target:
-            users_to_update.append(target)
-        else:
-            missing_emails.append(email)
-    if missing_emails:
-        raise OnyxError(
-            OnyxErrorCode.NOT_FOUND,
-            f"Users not found: {', '.join(missing_emails)}",
-        )
-
-    update_users_craft_enabled(
-        user_ids=[target.id for target in users_to_update],
-        craft_enabled=craft_access_update_request.craft_enabled,
-        db_session=db_session,
-    )
-
-    emit_audit_event(
-        AuditAction.USER_CRAFT_ACCESS_CHANGE,
-        AuditOutcome.SUCCESS,
-        actor=actor_from_user(current_user),
-        resource_type="user",
-        extra={
-            "target_emails": [target.email for target in users_to_update],
-            "craft_enabled": craft_access_update_request.craft_enabled,
+            "target_email": target.email,
+            "previous_is_admin": was_admin,
+            "is_admin": admin_access_update_request.is_admin,
         },
     )
 
@@ -247,10 +228,20 @@ async def test_upsert_user(
     _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
 ) -> None | FullUserSnapshot:
     """Test endpoint for upsert_saml_user. Only used for integration testing."""
+    if not INTEGRATION_TESTS_MODE:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND)
+
     user = await fetch_ee_implementation_or_noop(
         "onyx.server.saml", "upsert_saml_user", None
     )(email=request.email)
-    return FullUserSnapshot.from_user_model(user) if user else None
+    return (
+        FullUserSnapshot.from_user_model(
+            user,
+            is_admin=user_is_admin(user),
+        )
+        if user
+        else None
+    )
 
 
 @router.get("/manage/users/accepted", tags=PUBLIC_API_TAGS)
@@ -258,46 +249,54 @@ def list_accepted_users(
     q: str | None = Query(default=None),
     page_num: int = Query(0, ge=0),
     page_size: int = Query(10, ge=1, le=1000),
-    roles: list[UserRole] = Query(default=[]),
     is_active: bool | None = Query(default=None),
+    account_types: list[AccountType] = Query(default=[]),
+    # Accepted only to raise a clear error for callers still sending the
+    # removed ``roles`` filter; would otherwise be silently ignored by FastAPI
+    # and return unfiltered results.
+    roles: list[str] = Query(default=[], deprecated=True, include_in_schema=False),
     _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> PaginatedReturn[FullUserSnapshot]:
+    if roles:
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "The 'roles' query parameter has been removed. Use 'account_types' "
+            "(values: standard, bot, ext_perm_user, service_account, anonymous) "
+            "instead. Admin status is no longer a user role — it derives from "
+            "group membership and is returned on each user as 'is_admin'.",
+        )
+
     filtered_accepted_users = get_page_of_filtered_users(
         db_session=db_session,
         page_size=page_size,
         page_num=page_num,
         email_filter_string=q,
         is_active_filter=is_active,
-        roles_filter=roles,
+        account_type_filter=account_types or None,
     )
 
     total_accepted_users_count = get_total_filtered_users_count(
         db_session=db_session,
         email_filter_string=q,
         is_active_filter=is_active,
-        roles_filter=roles,
+        account_type_filter=account_types or None,
     )
 
     if not filtered_accepted_users:
-        logger.info("No users found")
         return PaginatedReturn(
             items=[],
-            total_items=0,
+            total_items=total_accepted_users_count,
         )
 
     user_ids = [user.id for user in filtered_accepted_users]
-    groups_by_user = batch_get_user_groups(db_session, user_ids)
+    groups_by_user = batch_get_user_groups(db_session, user_ids, include_default=True)
+    last_active_by_user = batch_get_last_active(db_session, user_ids)
 
     # Batch-fetch SCIM mappings to mark synced users
     scim_synced_ids: set[UUID] = set()
     try:
-        from onyx.db.models import ScimUserMapping
-
-        scim_mappings = db_session.scalars(
-            select(ScimUserMapping.user_id).where(ScimUserMapping.user_id.in_(user_ids))
-        ).all()
-        scim_synced_ids = set(scim_mappings)
+        scim_synced_ids = fetch_scim_synced_user_ids(db_session, user_ids)
     except Exception:
         logger.warning(
             "Failed to fetch SCIM mappings; marking all users as non-synced",
@@ -313,6 +312,8 @@ def list_accepted_users(
                     for gid, gname in groups_by_user.get(user.id, [])
                 ],
                 is_scim_synced=user.id in scim_synced_ids,
+                is_admin=user_is_admin(user),
+                last_active=last_active_by_user.get(user.id),
             )
             for user in filtered_accepted_users
         ],
@@ -333,17 +334,13 @@ def list_all_accepted_users(
         return []
 
     user_ids = [user.id for user in users]
-    groups_by_user = batch_get_user_groups(db_session, user_ids)
+    groups_by_user = batch_get_user_groups(db_session, user_ids, include_default=True)
+    last_active_by_user = batch_get_last_active(db_session, user_ids)
 
     # Batch-fetch SCIM mappings to mark synced users
     scim_synced_ids: set[UUID] = set()
     try:
-        from onyx.db.models import ScimUserMapping
-
-        scim_mappings = db_session.scalars(
-            select(ScimUserMapping.user_id).where(ScimUserMapping.user_id.in_(user_ids))
-        ).all()
-        scim_synced_ids = set(scim_mappings)
+        scim_synced_ids = fetch_scim_synced_user_ids(db_session, user_ids)
     except Exception:
         logger.warning(
             "Failed to fetch SCIM mappings; marking all users as non-synced",
@@ -358,6 +355,8 @@ def list_all_accepted_users(
                 for gid, gname in groups_by_user.get(user.id, [])
             ],
             is_scim_synced=user.id in scim_synced_ids,
+            is_admin=user_is_admin(user),
+            last_active=last_active_by_user.get(user.id),
         )
         for user in users
     ]
@@ -368,7 +367,7 @@ def get_user_counts(
     _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> dict[str, dict[str, int]]:
-    return get_user_counts_by_role_and_status(db_session)
+    return get_user_counts_by_account_type_and_status(db_session)
 
 
 @router.get("/manage/users/invited", tags=PUBLIC_API_TAGS)
@@ -387,6 +386,37 @@ def list_invited_users(
     return [InvitedUserSnapshot(email=email) for email in filtered_invited_emails]
 
 
+def _snapshots_with_groups(
+    db_session: Session,
+    accepted: list[User],
+    slack: list[User],
+    visible_group_ids: set[int] | None = None,
+) -> tuple[list[FullUserSnapshot], list[FullUserSnapshot]]:
+    """One membership lookup for both lists. Slack users are included because bot
+    memberships predating the join gate can still exist."""
+    groups_by_user = batch_get_user_groups(
+        db_session,
+        [user.id for user in (*accepted, *slack)],
+        include_default=True,
+    )
+    is_scoped = visible_group_ids is not None
+
+    def to_snapshot(user: User) -> FullUserSnapshot:
+        return FullUserSnapshot.from_user_model(
+            user,
+            groups=[
+                UserGroupInfo(id=gid, name=gname)
+                for gid, gname in groups_by_user.get(user.id, [])
+                if visible_group_ids is None or gid in visible_group_ids
+            ],
+            is_admin=False if is_scoped else user_is_admin(user),
+        )
+
+    return [to_snapshot(user) for user in accepted], [
+        to_snapshot(user) for user in slack
+    ]
+
+
 @router.get("/manage/users", tags=PUBLIC_API_TAGS)
 def list_all_users(
     q: str | None = None,
@@ -394,63 +424,88 @@ def list_all_users(
     slack_users_page: int | None = None,
     invited_page: int | None = None,
     include_api_keys: bool = False,
-    _: User = Depends(current_curator_or_admin_user),
+    current_user: User = Depends(
+        require_permission(Permission.READ_USERS, allow_scope=True)
+    ),
     db_session: Session = Depends(get_session),
 ) -> AllUsersResponse:
-    users = [
-        user
-        for user in get_all_users(db_session, email_filter_string=q)
-        if (include_api_keys or not is_api_key_email_address(user.email))
-    ]
+    is_global = has_global_permission(current_user, Permission.READ_USERS)
+    visible_group_ids = (
+        None
+        if is_global
+        else get_scoped_groups(current_user, db_session, Permission.MANAGE_USER_GROUPS)
+    )
+    if not is_global:
+        include_api_keys = False
 
-    slack_users = [user for user in users if user.account_type == AccountType.BOT]
-    accepted_users = [user for user in users if user.account_type != AccountType.BOT]
+    users = get_all_users(
+        db_session,
+        email_filter_string=q,
+        include_api_key_users=include_api_keys,
+    )
 
-    accepted_emails = {user.email for user in accepted_users}
-    slack_users_emails = {user.email for user in slack_users}
-    invited_emails = get_invited_users()
+    slack_users: list[User] = []
+    accepted_users: list[User] = []
+    for user in users:
+        if user.account_type == AccountType.BOT:
+            slack_users.append(user)
+        else:
+            accepted_users.append(user)
 
     # Filter out users who are already active (either accepted or slack users)
-    all_active_emails = accepted_emails | slack_users_emails
-    invited_emails = [
-        email for email in invited_emails if email not in all_active_emails
-    ]
+    all_active_emails = {user.email for user in users}
+    invited_emails = (
+        [email for email in get_invited_users() if email not in all_active_emails]
+        if is_global
+        else []
+    )
 
     if q:
-        invited_emails = [
-            email for email in invited_emails if re.search(r"{}".format(q), email, re.I)
-        ]
+        # Plain case-insensitive substring match (mirrors the ilike used for
+        # accepted users). Never compile q as a regex: it is attacker-controlled
+        # and a crafted pattern can cause catastrophic backtracking (ReDoS).
+        q_lower = q.lower()
+        invited_emails = [email for email in invited_emails if q_lower in email.lower()]
 
-    accepted_count = len(accepted_emails)
-    slack_users_count = len(slack_users_emails)
+    accepted_count = len(accepted_users)
+    slack_users_count = len(slack_users)
     invited_count = len(invited_emails)
 
     # If any of q, accepted_page, or invited_page is None, return all users
     if accepted_page is None or invited_page is None or slack_users_page is None:
+        accepted_snapshots, slack_snapshots = _snapshots_with_groups(
+            db_session, accepted_users, slack_users, visible_group_ids
+        )
         return AllUsersResponse(
-            accepted=[
-                FullUserSnapshot.from_user_model(user) for user in accepted_users
-            ],
-            slack_users=[
-                FullUserSnapshot.from_user_model(user) for user in slack_users
-            ],
+            accepted=accepted_snapshots,
+            slack_users=slack_snapshots,
             invited=[InvitedUserSnapshot(email=email) for email in invited_emails],
             accepted_pages=1,
             invited_pages=1,
             slack_users_pages=1,
         )
 
-    # Otherwise, return paginated results
-    return AllUsersResponse(
-        accepted=[FullUserSnapshot.from_user_model(user) for user in accepted_users][
+    # Otherwise, return paginated results. Slice before building snapshots so
+    # only the requested page is serialized.
+    accepted_snapshots, slack_snapshots = _snapshots_with_groups(
+        db_session,
+        accepted_users[
             accepted_page * USERS_PAGE_SIZE : (accepted_page + 1) * USERS_PAGE_SIZE
         ],
-        slack_users=[FullUserSnapshot.from_user_model(user) for user in slack_users][
+        slack_users[
             slack_users_page * USERS_PAGE_SIZE : (slack_users_page + 1)
             * USERS_PAGE_SIZE
         ],
-        invited=[InvitedUserSnapshot(email=email) for email in invited_emails][
-            invited_page * USERS_PAGE_SIZE : (invited_page + 1) * USERS_PAGE_SIZE
+        visible_group_ids,
+    )
+    return AllUsersResponse(
+        accepted=accepted_snapshots,
+        slack_users=slack_snapshots,
+        invited=[
+            InvitedUserSnapshot(email=email)
+            for email in invited_emails[
+                invited_page * USERS_PAGE_SIZE : (invited_page + 1) * USERS_PAGE_SIZE
+            ]
         ],
         accepted_pages=(accepted_count + USERS_PAGE_SIZE - 1) // USERS_PAGE_SIZE,
         invited_pages=(invited_count + USERS_PAGE_SIZE - 1) // USERS_PAGE_SIZE,
@@ -481,7 +536,7 @@ def download_users_csv(
         writer.writerow(
             [
                 sanitize_csv_cell(user.email),
-                user.role.value if user.role else "",
+                user.account_type.value if user.account_type else "",
                 "Active" if user.is_active else "Inactive",
             ]
         )
@@ -519,9 +574,9 @@ def bulk_invite_users(
             new_invited_emails.append(email_info.normalized)
 
     except (EmailUndeliverableError, EmailNotValidError) as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid email address: {email} - {str(e)}",  # ty: ignore[possibly-unresolved-reference]
+        raise OnyxError(
+            OnyxErrorCode.BAD_REQUEST,
+            f"Invalid email address: {email} - {str(e)}",  # ty: ignore[possibly-unresolved-reference]
         )
 
     # Count only new users (not already invited or existing) that need seats
@@ -562,7 +617,7 @@ def bulk_invite_users(
                 shared_session.commit()
                 trial_invite_reservation = num_new_invites
         enforce_invite_rate_limit(
-            redis_client=get_redis_client(tenant_id=tenant_id),
+            cache=get_cache_backend(tenant_id=tenant_id),
             admin_user_id=current_user.id,
             num_invites=len(emails_needing_seats),
             tenant_id=tenant_id,
@@ -571,7 +626,7 @@ def bulk_invite_users(
     if MULTI_TENANT:
         try:
             fetch_ee_implementation_or_noop(
-                "onyx.server.tenants.provisioning", "add_users_to_tenant", None
+                "onyx.db.user_tenant_mapping", "add_users_to_tenant", None
             )(new_invited_emails, tenant_id)
         except OnyxError:
             # Seat-limit / billing declines from the cloud check must reach
@@ -615,7 +670,7 @@ def bulk_invite_users(
     else:
         try:
             for email in emails_needing_seats:
-                send_user_email_invite(email, current_user, AUTH_TYPE)
+                send_user_email_invite(email, current_user)
             email_invite_status = EmailInviteStatus.SENT
         except Exception as e:
             logger.error("Error sending email invite to invited users: %s", e)
@@ -636,7 +691,7 @@ def bulk_invite_users(
             try:
                 write_invited_users(initial_invited_users)  # Reset to original state
                 fetch_ee_implementation_or_noop(
-                    "onyx.server.tenants.user_mapping", "remove_users_from_tenant", None
+                    "onyx.db.user_tenant_mapping", "remove_users_from_tenant", None
                 )(new_invited_emails, tenant_id)
             finally:
                 # Release the counter reservation regardless of whether the KV /
@@ -688,12 +743,12 @@ def remove_invited_user(
     tenant_id = get_current_tenant_id()
     if MULTI_TENANT and is_tenant_on_trial_fn(tenant_id):
         enforce_remove_invited_rate_limit(
-            redis_client=get_redis_client(tenant_id=tenant_id),
+            cache=get_cache_backend(tenant_id=tenant_id),
             admin_user_id=current_user.id,
         )
     if MULTI_TENANT:
         fetch_ee_implementation_or_noop(
-            "onyx.server.tenants.user_mapping", "remove_users_from_tenant", None
+            "onyx.db.user_tenant_mapping", "remove_users_from_tenant", None
         )([user_email.user_email], tenant_id)
     number_of_invited_users = remove_user_from_invited_users(user_email.user_email)
 
@@ -721,14 +776,14 @@ def deactivate_user_api(
     db_session: Session = Depends(get_session),
 ) -> None:
     if current_user.email == user_email.user_email:
-        raise HTTPException(status_code=400, detail="You cannot deactivate yourself")
+        raise OnyxError(OnyxErrorCode.BAD_REQUEST, "You cannot deactivate yourself")
 
     user_to_deactivate = get_user_by_email(
         email=user_email.user_email, db_session=db_session
     )
 
     if not user_to_deactivate:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found")
 
     if user_to_deactivate.is_active is False:
         logger.warning("%s is already deactivated", user_to_deactivate.email)
@@ -764,12 +819,12 @@ async def delete_user(
         email=user_email.user_email, db_session=db_session
     )
     if not user_to_delete:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found")
 
     if user_to_delete.is_active is True:
         logger.warning("%s must be deactivated before deleting", user_to_delete.email)
-        raise HTTPException(
-            status_code=400, detail="User must be deactivated before deleting"
+        raise OnyxError(
+            OnyxErrorCode.BAD_REQUEST, "User must be deactivated before deleting"
         )
 
     # Capture identifiers before the row is detached/deleted below.
@@ -782,7 +837,7 @@ async def delete_user(
     try:
         tenant_id = get_current_tenant_id()
         fetch_ee_implementation_or_noop(
-            "onyx.server.tenants.user_mapping", "remove_users_from_tenant", None
+            "onyx.db.user_tenant_mapping", "remove_users_from_tenant", None
         )([user_email.user_email], tenant_id)
         delete_user_from_db(user_to_delete, db_session)
         logger.info("Deleted user %s", user_to_delete.email)
@@ -803,10 +858,33 @@ async def delete_user(
                 "onyx.db.license", "invalidate_license_cache", None
             )()
 
+    except OnyxError:
+        db_session.rollback()
+        raise
     except Exception as e:
         db_session.rollback()
         logger.error("Error deleting user %s: %s", user_to_delete.email, str(e))
-        raise HTTPException(status_code=500, detail="Error deleting user")
+        raise OnyxError(OnyxErrorCode.INTERNAL_ERROR, "Error deleting user")
+
+
+@router.post("/manage/admin/transfer-private-plugins", tags=PUBLIC_API_TAGS)
+def transfer_private_plugins(
+    transfer_req: TransferPrivatePluginsRequest,
+    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> TransferPrivatePluginsResponse:
+    user = get_user_by_email(email=transfer_req.user_email, db_session=db_session)
+    if user is None:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found")
+    result = transfer_private_plugins__no_commit(
+        user_id=user.id,
+        new_owner_user_id=transfer_req.new_owner_user_id,
+        db_session=db_session,
+    )
+    db_session.commit()
+    return TransferPrivatePluginsResponse(
+        plugin_ids=result.plugin_ids, renames=result.renames
+    )
 
 
 @router.patch("/manage/admin/activate-user", tags=PUBLIC_API_TAGS)
@@ -821,7 +899,7 @@ def activate_user_api(
         email=user_email.user_email, db_session=db_session
     )
     if not user_to_activate:
-        raise HTTPException(status_code=404, detail="User not found")
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "User not found")
 
     if user_to_activate.is_active is True:
         logger.warning("%s is already activated", user_to_activate.email)
@@ -882,50 +960,45 @@ def list_all_users_basic_info(
     ]
 
 
-@router.get("/get-user-role", tags=PUBLIC_API_TAGS)
-async def get_user_role(
-    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
-) -> UserRoleResponse:
-    return UserRoleResponse(role=user.role)
-
-
-def get_current_auth_token_creation_redis(
+def get_current_auth_token_expiry_redis(
     user: User, request: Request
 ) -> datetime | None:
-    """Calculate the token creation time from Redis TTL information.
-
-    This function retrieves the authentication token from cookies,
-    checks its TTL in Redis, and calculates when the token was created.
-    Despite the function name, it returns the token creation time, not the expiration time.
     """
-    # Anonymous users don't have auth tokens
+    Reads the logical expiry embedded in the Redis token value; the physical TTL
+    outlives it by the grace window, so TTL back-calculation would overstate the
+    remaining session time. Pre-upgrade values are the exception: written
+    without the grace window, their TTL is the exact logical expiry, so it is
+    used directly.
+    """
+    # Anonymous users don't have auth tokens.
     if user.is_anonymous:
         return None
     try:
-        # Get the token from the request
         token = request.cookies.get(FASTAPI_USERS_AUTH_COOKIE_NAME)
         if not token:
             logger.debug("No auth token cookie found")
             return None
 
-        # Get the Redis client
+        # no-direct-redis: allow session store for AUTH_BACKEND=redis
         redis = get_raw_redis_client()
         redis_key = REDIS_AUTH_KEY_PREFIX + token
-
-        # Get the TTL of the token
-        ttl = cast(int, redis.ttl(redis_key))
-        if ttl <= 0:
-            logger.error("Token has expired or doesn't exist in Redis")
+        raw_value = redis.get(redis_key)
+        result = classify_session_token_value(cast(str | bytes | None, raw_value))
+        if isinstance(result, SessionRejection):
+            logger.error(
+                "Token of authenticated request is not live in Redis: %s",
+                result.reason.value,
+            )
             return None
 
-        # Calculate the creation time based on TTL and session expiry
-        # Current time minus (total session length minus remaining TTL)
-        current_time = datetime.now(timezone.utc)
-        token_creation_time = current_time - timedelta(
-            seconds=(SESSION_EXPIRE_TIME_SECONDS - ttl)
-        )
+        if result.issued_at is None:
+            # Pre-upgrade value: its physical TTL is its logical expiry.
+            ttl = cast(int, redis.ttl(redis_key))
+            if ttl <= 0:
+                return None
+            return datetime.now(timezone.utc) + timedelta(seconds=ttl)
 
-        return token_creation_time
+        return result.expires_at
 
     except Exception as e:
         logger.error("Error retrieving token expiration from Redis: %s", e)
@@ -972,26 +1045,37 @@ def get_current_token_creation_jwt(user: User, request: Request) -> datetime | N
         return None
 
 
-def _get_token_created_at(
+def _get_token_expires_at(
     user: User, request: Request, db_session: Session
 ) -> datetime | None:
     if AUTH_BACKEND == AuthBackend.REDIS:
-        return get_current_auth_token_creation_redis(user, request)
+        return get_current_auth_token_expiry_redis(user, request)
+
     if AUTH_BACKEND == AuthBackend.JWT:
-        return get_current_token_creation_jwt(user, request)
-    return get_current_token_creation_postgres(user, db_session)
+        token_created_at = get_current_token_creation_jwt(user, request)
+    else:
+        token_created_at = get_current_token_creation_postgres(user, db_session)
+    if token_created_at is None:
+        return None
+    return token_created_at + timedelta(seconds=SESSION_EXPIRE_TIME_SECONDS)
 
 
 @router.get("/me/permissions", tags=PUBLIC_API_TAGS)
 def get_current_user_permissions(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
-) -> list[str]:
-    return sorted(p.value for p in get_effective_permissions(user))
+    db_session: Session = Depends(get_session),
+) -> UserPermissionsResponse:
+    return UserPermissionsResponse(
+        permissions=sorted(p.value for p in get_effective_permissions(user)),
+        is_manager=user.is_group_manager,
+        managed_group_ids=sorted(get_scoped_groups(user, db_session)),
+    )
 
 
 @router.get("/me", tags=PUBLIC_API_TAGS, dependencies=[Depends(scope_exempt)])
 def verify_user_logged_in(
     request: Request,
+    response: Response,
     user: User | None = Depends(optional_user),
     db_session: Session = Depends(get_session),
 ) -> UserInfo:
@@ -1003,7 +1087,23 @@ def verify_user_logged_in(
         # If anonymous access is enabled, return anonymous user info
         if anonymous_user_enabled(tenant_id=tenant_id):
             store = get_kv_store()
-            return fetch_anonymous_user_info(store)
+            # A browser that still carries a signed-out user's cookie follows
+            # the workspace default like any other anonymous visitor.
+            set_preference_cookie(
+                request,
+                response,
+                NEXT_LOCALE_COOKIE_NAME,
+                resolve_user_language(None),
+            )
+            anonymous_preferences = fetch_user_preferences(
+                get_anonymous_user(), db_session
+            )
+            set_appearance_cookie(request, response, anonymous_preferences)
+            clear_unrecognized_session_cookie(response)
+            return fetch_anonymous_user_info(store, anonymous_preferences)
+        session_rejection_error = build_session_rejection_error()
+        if session_rejection_error is not None:
+            raise session_rejection_error
         raise BasicAuthenticationError(detail="Unauthorized")
 
     if user.oidc_expiry and user.oidc_expiry < datetime.now(timezone.utc):
@@ -1011,13 +1111,7 @@ def verify_user_logged_in(
             detail="Access denied. User's OIDC token has expired.",
         )
 
-    token_created_at = _get_token_created_at(user, request, db_session)
-
-    token_expires_at: datetime | None = None
-    if token_created_at is not None:
-        token_expires_at = token_created_at + timedelta(
-            seconds=SESSION_EXPIRE_TIME_SECONDS
-        )
+    token_expires_at = _get_token_expires_at(user, request, db_session)
     track_oidc = get_security_settings().track_external_idp_expiry
     # When OIDC tracking is enabled, cap expiry at the IdP token's lifetime.
     # Guard against stale oidc_expiry from a previous OIDC session (same comment
@@ -1040,20 +1134,20 @@ def verify_user_logged_in(
         team_name = tenant_id
     else:
         team_name = fetch_ee_implementation_or_noop(
-            "onyx.server.tenants.user_mapping", "get_tenant_id_for_email", None
+            "onyx.db.user_tenant_mapping", "get_tenant_id_for_email", None
         )(user.email)
 
         if MULTI_TENANT:
             if team_name != tenant_id:
                 user_count = fetch_ee_implementation_or_noop(
-                    "onyx.server.tenants.user_mapping", "get_tenant_count", None
+                    "onyx.db.user_tenant_mapping", "get_tenant_count", None
                 )(team_name)
                 new_tenant = TenantSnapshot(
                     tenant_id=team_name, number_of_users=user_count
                 )
 
             tenant_invitation = fetch_ee_implementation_or_noop(
-                "onyx.server.tenants.user_mapping", "get_tenant_invitation", None
+                "onyx.db.user_tenant_mapping", "get_tenant_invitation", None
             )(user.email)
 
     super_users_list = cast(
@@ -1069,22 +1163,93 @@ def verify_user_logged_in(
         for memory in get_memories_for_user(user.id, db_session)
     ]
 
+    preferences = fetch_user_preferences(user, db_session)
     user_info = UserInfo.from_model(
         user,
+        preferences,
         token_expires_at=token_expires_at,
         is_cloud_superuser=user.email in super_users_list,
         team_name=team_name,
+        tenant_id=tenant_id if MULTI_TENANT else None,
         tenant_info=TenantInfo(
             new_tenant=new_tenant,
             invitation=tenant_invitation,
         ),
         memories=memories,
+        effective_permissions=sorted(p.value for p in get_effective_permissions(user)),
     )
+
+    set_preference_cookie(
+        request,
+        response,
+        NEXT_LOCALE_COOKIE_NAME,
+        resolve_user_language(preferences.language),
+    )
+    set_appearance_cookie(request, response, preferences)
 
     return user_info
 
 
 """APIs to adjust user preferences"""
+
+
+class TemperatureDefaultRequest(BaseModel):
+    """The user's own default temperature. Null clears it."""
+
+    temperature_default: float | None = None
+
+    @field_validator("temperature_default")
+    @classmethod
+    def _validate_temperature(cls, value: float | None) -> float | None:
+        if value is not None and not 0 <= value <= 2:
+            raise OnyxError(
+                OnyxErrorCode.BAD_REQUEST,
+                f"temperature_default must be between 0 and 2, got {value}",
+            )
+        return value
+
+
+@router.patch("/temperature-default")
+def update_user_temperature_default_api(
+    request: TemperatureDefaultRequest,
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    upsert_user_preferences__no_commit(
+        db_session, user.id, temperature_default=request.temperature_default
+    )
+    db_session.commit()
+
+
+class ReasoningEffortDefaultRequest(BaseModel):
+    """The user's own default reasoning effort. Null clears it."""
+
+    reasoning_effort_default: ReasoningEffort | None = None
+
+    @field_validator("reasoning_effort_default", mode="before")
+    @classmethod
+    def _validate_reasoning_effort(cls, value: Any) -> Any:
+        # AUTO has no rank and an unset column already means it.
+        if value is None:
+            return value
+        try:
+            return parse_user_selectable_reasoning_effort(
+                value.value if isinstance(value, ReasoningEffort) else value
+            )
+        except ValueError as e:
+            raise OnyxError(OnyxErrorCode.BAD_REQUEST, str(e))
+
+
+@router.patch("/reasoning-effort-default")
+def update_user_reasoning_effort_default_api(
+    request: ReasoningEffortDefaultRequest,
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    upsert_user_preferences__no_commit(
+        db_session, user.id, reasoning_effort_default=request.reasoning_effort_default
+    )
+    db_session.commit()
 
 
 @router.patch("/temperature-override-enabled")
@@ -1093,9 +1258,10 @@ def update_user_temperature_override_enabled_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_temperature_override_enabled(
-        user.id, temperature_override_enabled, db_session
+    upsert_user_preferences__no_commit(
+        db_session, user.id, temperature_override_enabled=temperature_override_enabled
     )
+    db_session.commit()
 
 
 class ChosenDefaultModelRequest(BaseModel):
@@ -1108,7 +1274,10 @@ def update_user_shortcut_enabled_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_shortcut_enabled(user.id, shortcut_enabled, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, shortcut_enabled=shortcut_enabled
+    )
+    db_session.commit()
 
 
 @router.patch("/paste-as-tile")
@@ -1117,7 +1286,20 @@ def update_user_paste_as_tile_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_paste_as_tile(user.id, paste_as_tile, db_session)
+    upsert_user_preferences__no_commit(db_session, user.id, paste_as_tile=paste_as_tile)
+    db_session.commit()
+
+
+@router.patch("/interrupt-on-send")
+def update_user_interrupt_on_send_api(
+    interrupt_on_send: bool,
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    upsert_user_preferences__no_commit(
+        db_session, user.id, interrupt_on_send=interrupt_on_send
+    )
+    db_session.commit()
 
 
 @router.patch("/auto-scroll")
@@ -1126,7 +1308,10 @@ def update_user_auto_scroll_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_auto_scroll(user.id, request.auto_scroll, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, auto_scroll=request.auto_scroll
+    )
+    db_session.commit()
 
 
 @router.patch("/user/theme-preference")
@@ -1135,16 +1320,80 @@ def update_user_theme_preference_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_theme_preference(user.id, request.theme_preference, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, theme_preference=request.theme_preference
+    )
+    db_session.commit()
+
+
+PREFERENCE_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
+
+
+def set_preference_cookie(
+    request: Request, response: Response, key: str, value: str
+) -> None:
+    """Set a cookie that the Next.js server layout reads to render a saved
+    preference on first paint. The backend owns these cookies and the client
+    never writes them. A cookie the browser already holds is not re-sent."""
+    if request.cookies.get(key) == value:
+        return
+    response.set_cookie(
+        key=key,
+        value=value,
+        max_age=PREFERENCE_COOKIE_MAX_AGE_SECONDS,
+        path="/",
+        secure=WEB_DOMAIN.startswith("https"),
+        httponly=True,
+        samesite="lax",
+    )
 
 
 @router.patch("/user/language")
 def update_user_language_api(
-    request: LanguageRequest,
+    body: LanguageRequest,
+    request: Request,
+    response: Response,
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_language(user.id, request.language.value, db_session)
+    language: str | None = body.language.value if body.language else None
+    upsert_user_preferences__no_commit(db_session, user.id, language=language)
+    db_session.commit()
+    set_preference_cookie(
+        request, response, NEXT_LOCALE_COOKIE_NAME, resolve_user_language(language)
+    )
+
+
+def set_appearance_cookie(
+    request: Request, response: Response, preferences: UserPreferencesModel
+) -> None:
+    """The value is a form-encoded query string, percent-encoded once more so
+    it stays a plain cookie value (web/src/lib/appearance/preferences.ts reads it)."""
+    value = quote(
+        urlencode(
+            {
+                "interface_font": preferences.interface_font.value,
+                "response_font": preferences.response_font.value,
+                "motion": preferences.motion.value,
+            }
+        )
+    )
+    set_preference_cookie(request, response, APPEARANCE_COOKIE_NAME, value)
+
+
+@router.patch("/user/appearance")
+def update_user_appearance_api(
+    body: AppearanceRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    upsert_user_preferences__no_commit(
+        db_session, user.id, **body.model_dump(exclude_none=True)
+    )
+    db_session.commit()
+    set_appearance_cookie(request, response, fetch_user_preferences(user, db_session))
 
 
 @router.patch("/user/chat-background")
@@ -1153,7 +1402,10 @@ def update_user_chat_background_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_chat_background(user.id, request.chat_background, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, chat_background=request.chat_background
+    )
+    db_session.commit()
 
 
 @router.patch("/user/default-app-mode")
@@ -1162,7 +1414,10 @@ def update_user_default_app_mode_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_default_app_mode(user.id, request.default_app_mode, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, default_app_mode=request.default_app_mode
+    )
+    db_session.commit()
 
 
 @router.patch("/user/default-model")
@@ -1171,7 +1426,10 @@ def update_user_default_model_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_user_default_model(user.id, request.default_model, db_session)
+    upsert_user_preferences__no_commit(
+        db_session, user.id, default_model=request.default_model
+    )
+    db_session.commit()
 
 
 @router.patch("/user/personalization")
@@ -1180,41 +1438,104 @@ def update_user_personalization_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    new_name = request.name if request.name is not None else user.personal_name
-    new_role = request.role if request.role is not None else user.personal_role
-    current_use_memories = user.use_memories
-    new_use_memories = (
-        request.use_memories
-        if request.use_memories is not None
-        else current_use_memories
+    profile = request.model_dump(
+        include={"name", "preferred_name", "role"}, by_alias=True, exclude_none=True
     )
-    new_enable_memory_tool = (
-        request.enable_memory_tool
-        if request.enable_memory_tool is not None
-        else user.enable_memory_tool
-    )
-    existing_memories = [
-        MemoryItem(id=memory.id, content=memory.memory_text)
-        for memory in get_memories_for_user(user.id, db_session)
-    ]
-    new_memories = (
-        request.memories if request.memories is not None else existing_memories
-    )
-    new_user_preferences = (
-        request.user_preferences
-        if request.user_preferences is not None
-        else user.user_preferences
-    )
-
-    update_user_personalization(
+    if "preferred_name" in profile:
+        profile["preferred_name"] = profile["preferred_name"].strip() or None
+    # Runs first: it rejects the shared anonymous account before any write.
+    upsert_user_preferences__no_commit(
+        db_session,
         user.id,
-        personal_name=new_name,
-        personal_role=new_role,
-        use_memories=new_use_memories,
-        enable_memory_tool=new_enable_memory_tool,
-        memories=new_memories,
-        user_preferences=new_user_preferences,
-        db_session=db_session,
+        **request.model_dump(
+            include={"use_memories", "enable_memory_tool", "user_preferences"},
+            by_alias=True,
+            exclude_none=True,
+        ),
+    )
+    update_user_profile__no_commit(db_session, user.id, **profile)
+    if request.memories is not None:
+        replace_user_memories__no_commit(db_session, user.id, request.memories)
+    db_session.commit()
+
+
+@router.post("/user/profile-image")
+def upload_user_profile_image(
+    file: UploadFile,
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> UserProfileImageResponse:
+    upload = read_upload_within_limit(
+        file, MAX_PROFILE_IMAGE_UPLOAD_BYTES, "Profile photo"
+    )
+    file_id = get_default_file_store().save_file(
+        content=io.BytesIO(normalize_profile_image(upload)),
+        display_name=f"profile-image-{user.id}",
+        file_origin=FileOrigin.USER_PROFILE_IMAGE,
+        file_type=PROFILE_IMAGE_MIME_TYPE,
+    )
+    try:
+        previous_file_id = replace_user_profile_image_file_id(
+            user.id, file_id, db_session
+        )
+    except Exception:
+        delete_files_best_effort([file_id], "profile photo upload")
+        raise
+    if previous_file_id:
+        delete_files_best_effort([previous_file_id], "profile photo upload")
+    return UserProfileImageResponse(profile_image_file_id=file_id)
+
+
+@router.delete("/user/profile-image")
+def delete_user_profile_image(
+    user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    previous_file_id = replace_user_profile_image_file_id(user.id, None, db_session)
+    if previous_file_id:
+        delete_files_best_effort([previous_file_id], "profile photo delete")
+
+
+@router.get("/user/{user_id}/profile-image")
+def get_user_profile_image(
+    user_id: UUID,
+    request: Request,
+    _: User = Depends(require_permission(Permission.BASIC_ACCESS)),
+    db_session: Session = Depends(get_session),
+) -> Response:
+    # Every failure is a 404, so callers cannot probe which users exist.
+    profile_user = fetch_user_by_id(db_session, user_id)
+    file_id = profile_user.profile_image_file_id if profile_user else None
+    if not file_id:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "Profile photo not found")
+
+    # Serve only files that the upload route stored.
+    file_record = get_filerecord_by_file_id_optional(file_id, db_session)
+    if file_record is None or file_record.file_origin != FileOrigin.USER_PROFILE_IMAGE:
+        logger.warning(
+            "User %s references profile photo %s with no matching profile file record",
+            user_id,
+            file_id,
+        )
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "Profile photo not found")
+
+    # The client URL carries the file id, so a new photo is a new URL.
+    etag = f'"{file_id}-{RESPONSE_POLICY_VERSION}"'
+    cache_headers = {
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "ETag": etag,
+        "Vary": "Cookie",
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=cache_headers)
+
+    media_type, security_headers = resolve_inline_disposition(
+        file_record.file_type, inline_types=INLINE_SAFE_IMAGE_MIME_TYPES
+    )
+    return StreamingResponse(
+        get_default_file_store().read_file(file_id, mode="b"),
+        media_type=media_type,
+        headers={**cache_headers, **security_headers},
     )
 
 
@@ -1223,39 +1544,19 @@ class ReorderPinnedAssistantsRequest(BaseModel):
 
 
 @router.patch("/user/pinned-assistants")
-def update_user_pinned_assistants_api(
+def set_pinned_personas_api(
     request: ReorderPinnedAssistantsRequest,
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
     ordered_assistant_ids = request.ordered_assistant_ids
-    update_user_pinned_assistants(user.id, ordered_assistant_ids, db_session)
+    set_pinned_personas(
+        db_session=db_session, user=user, persona_ids=ordered_assistant_ids
+    )
 
 
 class ChosenAssistantsRequest(BaseModel):
     chosen_assistants: list[int]
-
-
-def update_assistant_visibility(
-    preferences: UserPreferences, assistant_id: int, show: bool
-) -> UserPreferences:
-    visible_assistants = preferences.visible_assistants or []
-    hidden_assistants = preferences.hidden_assistants or []
-
-    if show:
-        if assistant_id not in visible_assistants:
-            visible_assistants.append(assistant_id)
-        if assistant_id in hidden_assistants:
-            hidden_assistants.remove(assistant_id)
-    else:
-        if assistant_id in visible_assistants:
-            visible_assistants.remove(assistant_id)
-        if assistant_id not in hidden_assistants:
-            hidden_assistants.append(assistant_id)
-
-    preferences.visible_assistants = visible_assistants
-    preferences.hidden_assistants = hidden_assistants
-    return preferences
 
 
 @router.patch("/user/assistant-list/update/{assistant_id}")
@@ -1265,19 +1566,32 @@ def update_user_assistant_visibility_api(
     user: User = Depends(require_permission(Permission.BASIC_ACCESS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    user_preferences = UserInfo.from_model(user).preferences
-    updated_preferences = update_assistant_visibility(
-        user_preferences, assistant_id, show
+    preferences = fetch_user_preferences(user, db_session)
+    # Copies, so the loaded row is never changed in place.
+    visible_assistants = list(preferences.visible_assistants)
+    hidden_assistants = list(preferences.hidden_assistants)
+    added_to, removed_from = (
+        (visible_assistants, hidden_assistants)
+        if show
+        else (hidden_assistants, visible_assistants)
     )
-    if updated_preferences.chosen_assistants is not None:
-        updated_preferences.chosen_assistants.append(assistant_id)
-    update_user_assistant_visibility(
-        user.id,
-        updated_preferences.hidden_assistants,
-        updated_preferences.visible_assistants,
-        updated_preferences.chosen_assistants,
+    if assistant_id not in added_to:
+        added_to.append(assistant_id)
+    if assistant_id in removed_from:
+        removed_from.remove(assistant_id)
+    chosen_assistants = (
+        None
+        if preferences.chosen_assistants is None
+        else [*preferences.chosen_assistants, assistant_id]
+    )
+    upsert_user_preferences__no_commit(
         db_session,
+        user.id,
+        hidden_assistants=hidden_assistants,
+        visible_assistants=visible_assistants,
+        chosen_assistants=chosen_assistants,
     )
+    db_session.commit()
 
 
 @router.get("/user/assistant/preferences")
@@ -1291,7 +1605,8 @@ def get_user_assistant_preferences(
     )
     return {
         config.assistant_id: UserSpecificAssistantPreference(
-            disabled_tool_ids=config.disabled_tool_ids
+            disabled_tool_ids=config.disabled_tool_ids,
+            disabled_integration_ids=config.disabled_integration_ids,
         )
         for config in assistant_specific_configs
     }
@@ -1316,13 +1631,6 @@ def get_recent_files(
     db_session: Session = Depends(get_session),
 ) -> list[UserFileSnapshot]:
     user_id = user.id
-    user_files = (
-        db_session.query(UserFile)
-        .filter(UserFile.user_id == user_id)
-        .filter(UserFile.status != UserFileStatus.FAILED)
-        .filter(UserFile.status != UserFileStatus.DELETING)
-        .order_by(UserFile.last_accessed_at.desc())
-        .all()
-    )
+    user_files = fetch_recent_user_files(db_session, user_id)
 
     return [UserFileSnapshot.from_model(user_file) for user_file in user_files]
