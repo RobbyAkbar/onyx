@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { useFocusOnMount } from "@opal/hooks";
 import { handleEnterPress, useEscapePress } from "@/lib/typingUtils";
 import { UNNAMED_CHAT } from "@/lib/constants";
 import { cn } from "@opal/utils";
@@ -21,6 +22,8 @@ export default function ButtonRenaming({
   const [renamingValue, setRenamingValue] = useState(
     initialName || UNNAMED_CHAT
   );
+
+  const focusOnMount = useFocusOnMount<HTMLInputElement>();
 
   useEscapePress(onClose, true);
 
@@ -47,12 +50,12 @@ export default function ButtonRenaming({
       onBlur={onClose}
       value={renamingValue}
       className={cn(
-        "bg-transparent outline-hidden w-full resize-none overflow-x-hidden overflow-y-hidden whitespace-nowrap no-scrollbar font-main-content-body",
+        "-mx-1 w-full resize-none overflow-x-hidden overflow-y-hidden whitespace-nowrap no-scrollbar rounded-08 bg-background-neutral-00 px-1 font-main-ui-body text-text-04 outline outline-1 -outline-offset-1 outline-border-04 focus:outline-border-05",
         className
       )}
       onChange={(event) => setRenamingValue(event.target.value)}
       onKeyDown={handleEnterPress(() => submitRename())}
-      autoFocus
+      ref={focusOnMount}
     />
   );
 }

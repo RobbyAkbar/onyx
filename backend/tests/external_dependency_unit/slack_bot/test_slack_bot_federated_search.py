@@ -1,44 +1,49 @@
 # NOTE: ruff and black disagree after applying this noqa, so we just set file-level.
 # ruff: noqa: ARG005
 import os
+from collections.abc import Generator
 from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import Mock
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
-from onyx.db.llm import update_default_provider
-from onyx.db.llm import upsert_llm_provider
-from onyx.server.manage.llm.models import LLMProviderUpsertRequest
-from onyx.server.manage.llm.models import ModelConfigurationUpsertRequest
+from onyx.db.llm import set_role_model, upsert_llm_provider
+from onyx.server.manage.llm.models import (
+    LLMProviderUpsertRequest,
+    ModelConfigurationUpsertRequest,
+)
 
 # Set environment variables to disable model server for testing
 os.environ["DISABLE_MODEL_SERVER"] = "true"
 os.environ["MODEL_SERVER_HOST"] = "disabled"
 os.environ["MODEL_SERVER_PORT"] = "9000"
 
+import pytest
 from slack_sdk.errors import SlackApiError
 from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from onyx.configs.constants import FederatedConnectorSource
 from onyx.context.search.federated.slack_search import fetch_and_cache_channel_metadata
-from onyx.db.models import DocumentSet
-from onyx.db.models import FederatedConnector
-from onyx.db.models import FederatedConnector__DocumentSet
-from onyx.db.models import LLMProvider
-from onyx.db.models import Persona
-from onyx.db.models import Persona__DocumentSet
-from onyx.db.models import Persona__Tool
-from onyx.db.models import SlackBot
-from onyx.db.models import SlackChannelConfig
-from onyx.db.models import User
+from onyx.db.enums import ModelRole
+from onyx.db.models import (
+    DocumentSet,
+    FederatedConnector,
+    FederatedConnector__DocumentSet,
+    LLMProvider,
+    Persona,
+    Persona__DocumentSet,
+    Persona__Tool,
+    SlackBot,
+    SlackChannelConfig,
+    User,
+)
 from onyx.db.tools import get_builtin_tool
 from onyx.llm.constants import LlmProviderNames
 from onyx.onyxbot.slack.listener import process_message
 from onyx.onyxbot.slack.models import ChannelType
 from onyx.tools.built_in_tools import SearchTool
 from tests.external_dependency_unit.conftest import create_test_user
+from tests.utils.secret_names import TestSecret
 
 
 def _create_test_persona_with_slack_config(db_session: Session) -> Persona | None:
@@ -119,10 +124,10 @@ def _create_mock_slack_client(
     )
 
     mock_users_info_response = Mock()
-    mock_users_info_response.__getitem__ = Mock(
-        side_effect=lambda key: {"ok": True}[key]
-    )
+    # A real SlackResponse carries the whole parsed body (including ``ok``) in
+    # ``.data``, and its subscript access reads from it.
     mock_users_info_response.data = {
+        "ok": True,
         "user": {
             "id": "U9876543210",
             "name": "testuser",
@@ -133,8 +138,11 @@ def _create_mock_slack_client(
                 "last_name": "User",
                 "email": "test@example.com",
             },
-        }
+        },
     }
+    mock_users_info_response.__getitem__ = Mock(
+        side_effect=mock_users_info_response.data.__getitem__
+    )
     mock_client.web_client.users_info = Mock(return_value=mock_users_info_response)
 
     mock_auth_test_response = {
@@ -230,6 +238,17 @@ def _create_mock_slack_client(
     return mock_client
 
 
+@pytest.fixture(autouse=True)
+def _no_token_budgets() -> Generator[None, None, None]:
+    """Budgets left in the shared DB by other suites must not block these
+    answers; enforcement is covered in test_llm_entrypoint_budgets.py."""
+    with patch(
+        "onyx.onyxbot.slack.handlers.handle_regular_answer.check_token_rate_limits"
+    ):
+        yield
+
+
+@pytest.mark.secrets(TestSecret.OPENAI_API_KEY)
 class TestSlackBotFederatedSearch:
     """Test Slack bot federated search functionality"""
 
@@ -411,7 +430,7 @@ class TestSlackBotFederatedSearch:
 
         mock_get_channel_type_from_id.side_effect = mock_channel_type_response
 
-    def _setup_llm_provider(self, db_session: Session) -> None:
+    def _setup_llm_provider(self, db_session: Session, api_key: str) -> None:
         """Create a default LLM provider in the database for testing with real API key"""
         # Delete any existing default LLM provider to ensure clean state
         # Use SQL-level delete to properly trigger ON DELETE CASCADE
@@ -423,12 +442,6 @@ class TestSlackBotFederatedSearch:
             db_session.execute(delete(LLMProvider).where(LLMProvider.id == provider.id))
         db_session.commit()
 
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            raise ValueError(
-                "OPENAI_API_KEY environment variable not set - test requires real API key"
-            )
-
         provider_view = upsert_llm_provider(
             LLMProviderUpsertRequest(
                 name=f"test-llm-provider-{uuid4().hex[:8]}",
@@ -437,17 +450,22 @@ class TestSlackBotFederatedSearch:
                 is_public=True,
                 model_configurations=[
                     ModelConfigurationUpsertRequest(
-                        name="gpt-4o",
+                        name="gpt-6-luna",
                         is_visible=True,
                         max_input_tokens=None,
-                        display_name="gpt-4o",
+                        display_name="gpt-6-luna",
                     ),
                 ],
             ),
             db_session=db_session,
         )
 
-        update_default_provider(provider_view.id, "gpt-4o", db_session)
+        set_role_model(
+            db_session=db_session,
+            role=ModelRole.CHAT,
+            provider_id=provider_view.id,
+            model_name="gpt-6-luna",
+        )
 
     def _teardown_common_mocks(self, patches: list) -> None:
         """Stop all patches"""
@@ -456,17 +474,18 @@ class TestSlackBotFederatedSearch:
 
     @patch("onyx.utils.gpu_utils.fast_gpu_status_request", return_value=False)
     @patch(
-        "onyx.document_index.vespa.vespa_document_index.VespaDocumentIndex.hybrid_retrieval",
+        "onyx.document_index.opensearch.opensearch_document_index.OpenSearchIndexPair.hybrid_retrieval",
         return_value=[],
     )
     def test_slack_bot_public_channel_filtering(
         self,
-        mock_vespa: Mock,  # noqa: ARG002
+        mock_hybrid_retrieval: Mock,  # noqa: ARG002
         mock_gpu_status: Mock,  # noqa: ARG002
         db_session: Session,
+        test_secrets: dict[TestSecret, str],
     ) -> None:
         """Test that slack bot in public channel sees only public channel messages"""
-        self._setup_llm_provider(db_session)
+        self._setup_llm_provider(db_session, test_secrets[TestSecret.OPENAI_API_KEY])
 
         user, persona, federated_connector, slack_bot, slack_channel_config = (
             self._setup_test_environment(db_session)
@@ -516,17 +535,18 @@ class TestSlackBotFederatedSearch:
 
     @patch("onyx.utils.gpu_utils.fast_gpu_status_request", return_value=False)
     @patch(
-        "onyx.document_index.vespa.vespa_document_index.VespaDocumentIndex.hybrid_retrieval",
+        "onyx.document_index.opensearch.opensearch_document_index.OpenSearchIndexPair.hybrid_retrieval",
         return_value=[],
     )
     def test_slack_bot_private_channel_filtering(
         self,
-        mock_vespa: Mock,  # noqa: ARG002
+        mock_hybrid_retrieval: Mock,  # noqa: ARG002
         mock_gpu_status: Mock,  # noqa: ARG002
         db_session: Session,
+        test_secrets: dict[TestSecret, str],
     ) -> None:
         """Test that slack bot in private channel sees private + public channel messages"""
-        self._setup_llm_provider(db_session)
+        self._setup_llm_provider(db_session, test_secrets[TestSecret.OPENAI_API_KEY])
 
         user, persona, federated_connector, slack_bot, slack_channel_config = (
             self._setup_test_environment(db_session)
@@ -576,17 +596,18 @@ class TestSlackBotFederatedSearch:
 
     @patch("onyx.utils.gpu_utils.fast_gpu_status_request", return_value=False)
     @patch(
-        "onyx.document_index.vespa.vespa_document_index.VespaDocumentIndex.hybrid_retrieval",
+        "onyx.document_index.opensearch.opensearch_document_index.OpenSearchIndexPair.hybrid_retrieval",
         return_value=[],
     )
     def test_slack_bot_dm_filtering(
         self,
-        mock_vespa: Mock,  # noqa: ARG002
+        mock_hybrid_retrieval: Mock,  # noqa: ARG002
         mock_gpu_status: Mock,  # noqa: ARG002
         db_session: Session,
+        test_secrets: dict[TestSecret, str],
     ) -> None:
         """Test that slack bot in DM sees all messages (no filtering)"""
-        self._setup_llm_provider(db_session)
+        self._setup_llm_provider(db_session, test_secrets[TestSecret.OPENAI_API_KEY])
 
         user, persona, federated_connector, slack_bot, slack_channel_config = (
             self._setup_test_environment(db_session)
@@ -636,7 +657,7 @@ class TestSlackBotFederatedSearch:
             self._teardown_common_mocks(patches)
 
 
-@patch("onyx.context.search.federated.slack_search.get_redis_client")
+@patch("onyx.context.search.federated.slack_search.get_cache_backend")
 @patch("onyx.context.search.federated.slack_search.WebClient")
 def test_missing_scope_resilience(
     mock_web_client: Mock, mock_redis_client: Mock
@@ -727,7 +748,7 @@ def test_missing_scope_resilience(
     assert result["D9876543210"]["type"] == "im"
 
 
-@patch("onyx.context.search.federated.slack_search.get_redis_client")
+@patch("onyx.context.search.federated.slack_search.get_cache_backend")
 @patch("onyx.context.search.federated.slack_search.WebClient")
 def test_multiple_missing_scopes_resilience(
     mock_web_client: Mock, mock_redis_client: Mock

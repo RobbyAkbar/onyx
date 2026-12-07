@@ -1,13 +1,18 @@
+import re
+from collections.abc import Iterable
+
+from pydantic import BaseModel
+
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.models import InferenceChunk
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.models import SearchDoc
+from onyx.context.search.models import InferenceChunk, InferenceSection, SearchDoc
 from onyx.tools.tool_implementations.open_url.models import WebContent
 from onyx.tools.tool_implementations.open_url.snippet_matcher import (
     find_snippet_in_content,
 )
-from onyx.tools.tool_implementations.web_search.models import WEB_SEARCH_PREFIX
-from onyx.tools.tool_implementations.web_search.models import WebSearchResult
+from onyx.tools.tool_implementations.web_search.models import (
+    WEB_SEARCH_PREFIX,
+    WebSearchResult,
+)
 
 TRUNCATED_CONTENT_SUFFIX = " [...truncated]"
 TRUNCATED_CONTENT_PREFIX = "[...truncated] "
@@ -24,10 +29,9 @@ def filter_web_search_results_with_no_title_or_snippet(
     titles/snippets for display and prompting, so we drop those empty entries
     centrally (rather than duplicating the check in each client).
     """
-    filtered: list[WebSearchResult] = []
-    for result in results:
-        if result.title.strip() or result.snippet.strip():
-            filtered.append(result)
+    filtered: list[WebSearchResult] = [
+        result for result in results if result.title.strip() or result.snippet.strip()
+    ]
     return filtered
 
 
@@ -195,7 +199,7 @@ def inference_section_from_internet_search_result(
     )
 
 
-def extract_url_snippet_map(documents: list[SearchDoc]) -> dict[str, str]:
+def extract_url_snippet_map(documents: Iterable[SearchDoc]) -> dict[str, str]:
     """
     Given a list of SearchDocs, this will extract the url -> summary map.
     """
@@ -204,3 +208,34 @@ def extract_url_snippet_map(documents: list[SearchDoc]) -> dict[str, str]:
         if document.source_type == DocumentSource.WEB and document.link:
             url_snippet_map[document.link] = document.blurb
     return url_snippet_map
+
+
+_SITE_OPERATOR_RE = re.compile(r"(?<!\S)(-?)site:\s*(\S+)", re.IGNORECASE)
+
+
+class SiteOperators(BaseModel):
+    query: str
+    include_domains: list[str]
+    exclude_domains: list[str]
+
+
+def extract_site_operators(query: str) -> SiteOperators:
+    """Split `site:` and `-site:` operators out of a query.
+
+    Domains keep any path, for example "reddit.com/r/leagueoflegends". With
+    only include operators, the first include domain becomes the query.
+    """
+    include_domains: list[str] = []
+    exclude_domains: list[str] = []
+    for negated, domain in _SITE_OPERATOR_RE.findall(query):
+        (exclude_domains if negated else include_domains).append(domain)
+    cleaned_query = " ".join(_SITE_OPERATOR_RE.sub(" ", query).split())
+
+    if not cleaned_query and include_domains:
+        cleaned_query = include_domains[0]
+
+    return SiteOperators(
+        query=cleaned_query,
+        include_domains=include_domains,
+        exclude_domains=exclude_domains,
+    )

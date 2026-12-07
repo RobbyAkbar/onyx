@@ -1,10 +1,13 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { markdown } from "@opal/utils";
 import { useSWRConfig } from "swr";
 import { useFormikContext } from "formik";
-import { InputDivider } from "@opal/layouts";
+import { InputDivider, toast } from "@opal/layouts";
+import { Tabs } from "@opal/components";
 import {
+  BifrostApiMode,
   LLMProviderFormProps,
   LLMProviderName,
   LLMProviderView,
@@ -14,7 +17,6 @@ import {
   useInitialValues,
   buildValidationSchema,
   BaseLLMFormValues,
-  mergeFetchedModelConfigurations,
 } from "@/sections/modals/languageModels/utils";
 import { submitProvider } from "@/sections/modals/languageModels/svc";
 import { LLMProviderConfiguredSource } from "@/lib/analytics/utils";
@@ -24,10 +26,30 @@ import {
   ModelSelectionField,
   DisplayNameField,
   ModelAccessField,
+  ModalTabs,
   ModalWrapper,
 } from "@/sections/modals/languageModels/shared";
-import { toast } from "@/hooks/useToast";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
+
+const DEFAULT_API_MODE: BifrostApiMode = "chat_completions";
+const BIFROST_API_MODE_KEY = "bifrost_api_mode";
+
+const API_MODE_TABS = [
+  {
+    value: "chat_completions",
+    titleKey: "bifrost.apiMode.chatCompletions.label",
+    subtitle: "/v1/chat/completions",
+  },
+  {
+    value: "responses",
+    titleKey: "bifrost.apiMode.responses.label",
+    subtitle: "/v1/responses",
+  },
+] as const satisfies readonly {
+  value: BifrostApiMode;
+  titleKey: string;
+  subtitle: string;
+}[];
 
 interface BifrostModalValues extends BaseLLMFormValues {
   api_key: string;
@@ -43,40 +65,64 @@ function BifrostModalInternals({
   existingLlmProvider,
   isOnboarding,
 }: BifrostModalInternalsProps) {
+  const t = useTranslations("admin.languageModels.modals");
+  const tPlaceholders = useTranslations("common.placeholders");
   const formikProps = useFormikContext<BifrostModalValues>();
+  const { setFieldValue, values } = formikProps;
 
-  const isFetchDisabled = !formikProps.values.api_base;
+  const mode =
+    (values.custom_config?.[BIFROST_API_MODE_KEY] as
+      | BifrostApiMode
+      | undefined) ?? DEFAULT_API_MODE;
 
-  const handleFetchModels = async () => {
+  // The API key is optional.
+  const canFetch = !!formikProps.values.api_base;
+
+  const handleFetchModels = async (signal: AbortSignal) => {
     const { models, error } = await fetchBifrostModels({
       api_base: formikProps.values.api_base,
       api_key: formikProps.values.api_key || undefined,
       provider_id: existingLlmProvider?.id ?? undefined,
+      signal,
     });
     if (error) {
       throw new Error(error);
     }
-    formikProps.setFieldValue(
-      "model_configurations",
-      mergeFetchedModelConfigurations(
-        models,
-        formikProps.values.model_configurations
-      )
-    );
+    return models;
   };
 
   return (
     <>
+      <ModalTabs
+        value={mode}
+        onValueChange={(next) =>
+          setFieldValue("custom_config", {
+            ...values.custom_config,
+            [BIFROST_API_MODE_KEY]: next as BifrostApiMode,
+          })
+        }
+      >
+        <Tabs.List>
+          {API_MODE_TABS.map((tab) => (
+            <Tabs.Trigger
+              key={tab.value}
+              value={tab.value}
+              description={tab.subtitle}
+            >
+              {t(tab.titleKey)}
+            </Tabs.Trigger>
+          ))}
+        </Tabs.List>
+      </ModalTabs>
+
       <APIBaseField
-        subDescription="Paste your Bifrost gateway endpoint URL (including API version)."
-        placeholder="https://your-bifrost-gateway.com/v1"
+        subDescription={t("bifrost.apiBaseField.description")}
+        placeholder={tPlaceholders("bifrost.apiBase")}
       />
 
       <APIKeyField
         optional
-        subDescription={markdown(
-          "Paste your API key from [Bifrost](https://docs.getbifrost.ai/overview) to access your models."
-        )}
+        subDescription={markdown(t("bifrost.apiKeyField.description"))}
       />
 
       {!isOnboarding && (
@@ -89,7 +135,7 @@ function BifrostModalInternals({
       <InputDivider />
       <ModelSelectionField
         shouldShowAutoUpdateToggle={false}
-        onRefetch={isFetchDisabled ? undefined : handleFetchModels}
+        onRefetch={canFetch ? handleFetchModels : undefined}
       />
 
       {!isOnboarding && (
@@ -110,18 +156,33 @@ export default function BifrostModal({
   onSuccess,
   analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
 
   const onClose = () => onOpenChange?.(false);
 
-  const initialValues: BifrostModalValues = useInitialValues(
+  const baseValues = useInitialValues(
     isOnboarding,
     LLMProviderName.BIFROST,
     existingLlmProvider
   ) as BifrostModalValues;
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  // useInitialValues drops custom_config, so seed it for submitProvider's
+  // custom_config_changed diff, preserving any other stored entries.
+  const initialMode =
+    (existingLlmProvider?.custom_config?.[BIFROST_API_MODE_KEY] as
+      | BifrostApiMode
+      | undefined) ?? DEFAULT_API_MODE;
+  const initialValues: BifrostModalValues = {
+    ...baseValues,
+    custom_config: {
+      ...existingLlmProvider?.custom_config,
+      [BIFROST_API_MODE_KEY]: initialMode,
+    },
+  };
+
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiBase: true,
   });
 
@@ -134,6 +195,7 @@ export default function BifrostModal({
       validationSchema={validationSchema}
       onSubmit={async (values, { setSubmitting, setStatus }) => {
         await submitProvider({
+          t,
           analyticsSource:
             analyticsSource ??
             (isOnboarding
@@ -152,11 +214,6 @@ export default function BifrostModal({
               await onSuccess();
             } else {
               await refreshLlmProviderCaches(mutate);
-              toast.success(
-                existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
-              );
             }
           },
         });

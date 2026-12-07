@@ -1,23 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { setDocumentVisibility } from "@tests/setup/test-utils";
 import { useTokenRefresh } from "@/lib/auth/hooks";
-import { AuthType, AuthTypeMetadata } from "@/lib/auth/types";
 import { User } from "@/lib/types";
-
-const baseAuthMetadata = (authType: AuthType): AuthTypeMetadata => ({
-  authType,
-  autoRedirect: false,
-  requiresVerification: false,
-  anonymousUserEnabled: null,
-  passwordMinLength: 0,
-  passwordMaxLength: Infinity,
-  passwordRequireUppercase: false,
-  passwordRequireLowercase: false,
-  passwordRequireDigit: false,
-  passwordRequireSpecialChar: false,
-  hasUsers: true,
-  oauthEnabled: false,
-});
 
 const fakeUser = { id: "user-1" } as User;
 
@@ -30,53 +14,13 @@ describe("useTokenRefresh", () => {
   });
 
   test("does not call /api/auth/refresh while auth type metadata is loading", () => {
-    renderHook(() =>
-      useTokenRefresh(
-        fakeUser,
-        baseAuthMetadata(AuthType.BASIC),
-        true,
-        jest.fn()
-      )
-    );
+    renderHook(() => useTokenRefresh(fakeUser, true, jest.fn()));
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  test("does not call /api/auth/refresh for SAML deployments", () => {
-    renderHook(() =>
-      useTokenRefresh(
-        fakeUser,
-        baseAuthMetadata(AuthType.SAML),
-        false,
-        jest.fn()
-      )
-    );
-
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  test("does not call /api/auth/refresh for OIDC deployments", () => {
-    renderHook(() =>
-      useTokenRefresh(
-        fakeUser,
-        baseAuthMetadata(AuthType.OIDC),
-        false,
-        jest.fn()
-      )
-    );
-
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  test("calls /api/auth/refresh once when auth type is BASIC and user is present", async () => {
-    renderHook(() =>
-      useTokenRefresh(
-        fakeUser,
-        baseAuthMetadata(AuthType.BASIC),
-        false,
-        jest.fn()
-      )
-    );
+  test("calls /api/auth/refresh once when user is present", async () => {
+    renderHook(() => useTokenRefresh(fakeUser, false, jest.fn()));
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(fetchMock).toHaveBeenCalledWith("/api/auth/refresh", {
@@ -88,15 +32,12 @@ describe("useTokenRefresh", () => {
   test("does not loop when /api/auth/refresh returns 404 and parent re-renders", async () => {
     fetchMock.mockResolvedValue({ ok: false, status: 404 });
     const onRefreshFail = jest.fn().mockResolvedValue(undefined);
+    const consoleWarn = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
 
     const { rerender } = renderHook(
-      ({ user }: { user: User }) =>
-        useTokenRefresh(
-          user,
-          baseAuthMetadata(AuthType.BASIC),
-          false,
-          onRefreshFail
-        ),
+      ({ user }: { user: User }) => useTokenRefresh(user, false, onRefreshFail),
       { initialProps: { user: { ...fakeUser } } }
     );
 
@@ -109,20 +50,15 @@ describe("useTokenRefresh", () => {
     }
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(consoleWarn).toHaveBeenCalledTimes(1);
+    consoleWarn.mockRestore();
   });
 
   test("hidden tabs do not refresh; returning to visibility catches up", async () => {
     jest.useFakeTimers();
     try {
       setDocumentVisibility(false);
-      renderHook(() =>
-        useTokenRefresh(
-          fakeUser,
-          baseAuthMetadata(AuthType.BASIC),
-          false,
-          jest.fn()
-        )
-      );
+      renderHook(() => useTokenRefresh(fakeUser, false, jest.fn()));
 
       await act(async () => {
         jest.advanceTimersByTime(31 * 60 * 1000);

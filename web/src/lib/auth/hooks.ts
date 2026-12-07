@@ -1,17 +1,18 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname } from "@opal/navigation";
+import { useEffect, useRef, useState } from "react";
 import useSWR from "swr";
 import { SWR_KEYS } from "@/lib/swr-keys";
 import { NO_AUTH_USER_ID } from "@/lib/extension/constants";
-import { AuthType, AuthTypeMetadata } from "@/lib/auth/types";
-import { NEXT_PUBLIC_CLOUD_ENABLED } from "@/lib/constants";
+import { AuthTypeMetadata, SessionEndReason } from "@/lib/auth/types";
+import { FetchError } from "@/lib/fetcher";
 import { User } from "@/lib/types";
 import { getSecondsUntilExpiration } from "@opal/time";
 import { logout } from "@/lib/users/svc";
 import { useCurrentUser } from "@/lib/users/hooks";
 import { isAuthPath } from "@/lib/auth/paths";
+import { sessionEndReasonFromErrorCode } from "@/lib/auth/utils";
 import { fetchAuthTypeMetadata } from "@/lib/auth/svc";
 
 const REFRESH_INTERVAL = 600000;
@@ -42,6 +43,17 @@ function computeSecondsUntilExpiration(user: User): number | null {
   return getSecondsUntilExpiration(new Date(user.token_expires_at));
 }
 
+function parseSessionEndReason(error: unknown): SessionEndReason | null {
+  if (!(error instanceof FetchError)) return null;
+  return sessionEndReasonFromErrorCode(error.info?.error_code);
+}
+
+export interface SessionWatcherResult {
+  sessionEnded: boolean;
+  /** Rejection code from the 403 that ended the session; null when absent. */
+  sessionEndReason: SessionEndReason | null;
+}
+
 /**
  * Detects whether the user's session has ended mid-use.
  *
@@ -58,20 +70,41 @@ function computeSecondsUntilExpiration(user: User): number | null {
  * Side effect: calls `logout()` to clear the server session on a 403 for a
  * previously-authenticated user.
  */
-export function useSessionWatcher(): boolean {
+export function useSessionWatcher(): SessionWatcherResult {
   const pathname = usePathname();
   const inAuthFlow = isAuthPath(pathname);
 
   const { user, mutateUser, userError } = useCurrentUser();
   const expiryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hasSeenAuthenticatedUserRef = useRef(false);
+  const [hasSeenAuthenticatedUserState, setHasSeenAuthenticatedUserState] =
+    useState(false);
+  const [sessionEndReasonState, setSessionEndReasonState] =
+    useState<SessionEndReason | null>(null);
 
   // Entering login/logout is a session boundary: forget the prior session so a
   // lingering 403 can't resurface the "logged out" modal on the login page.
-  if (inAuthFlow) {
-    hasSeenAuthenticatedUserRef.current = false;
-  } else if (user) {
-    hasSeenAuthenticatedUserRef.current = true;
+  const hasSeenAuthenticatedUser = inAuthFlow
+    ? false
+    : user
+      ? true
+      : hasSeenAuthenticatedUserState;
+  if (hasSeenAuthenticatedUserState !== hasSeenAuthenticatedUser) {
+    setHasSeenAuthenticatedUserState(hasSeenAuthenticatedUser);
+  }
+
+  const sessionEnded =
+    !inAuthFlow && userError?.status === 403 && hasSeenAuthenticatedUser;
+
+  // Latch the first 403's reason: a later refetch can reclassify (e.g. EXPIRED
+  // becomes UNRECOGNIZED once the server-side grace window lapses) and must
+  // not flip the modal copy while it is up.
+  const sessionEndReason = !sessionEnded
+    ? null
+    : sessionEndReasonState === null
+      ? parseSessionEndReason(userError)
+      : sessionEndReasonState;
+  if (sessionEndReasonState !== sessionEndReason) {
+    setSessionEndReasonState(sessionEndReason);
   }
 
   useEffect(() => {
@@ -79,7 +112,14 @@ export function useSessionWatcher(): boolean {
     const seconds = computeSecondsUntilExpiration(user);
     if (seconds === null) return;
     if (expiryTimeoutRef.current) clearTimeout(expiryTimeoutRef.current);
-    expiryTimeoutRef.current = setTimeout(() => mutateUser(), seconds * 1000);
+    // Fire 2s past the wall: firing at (or, via flooring, just before) it gets
+    // a 200 with deep-equal data, which never re-runs this effect — the
+    // one-shot timer disarms and the session dies unwatched. A 200 after the
+    // wall means the session moved, and its new expiry re-arms us.
+    expiryTimeoutRef.current = setTimeout(
+      () => mutateUser(),
+      (seconds + 2) * 1000
+    );
   }, [inAuthFlow, user, mutateUser]);
 
   useEffect(() => {
@@ -90,57 +130,42 @@ export function useSessionWatcher(): boolean {
 
   useEffect(() => {
     if (inAuthFlow) return;
-    if (userError?.status === 403 && hasSeenAuthenticatedUserRef.current) {
+    if (userError?.status === 403 && hasSeenAuthenticatedUser) {
       logout();
     }
-  }, [inAuthFlow, userError]);
+  }, [inAuthFlow, userError, hasSeenAuthenticatedUser]);
 
-  return (
-    !inAuthFlow &&
-    userError?.status === 403 &&
-    hasSeenAuthenticatedUserRef.current
-  );
+  return { sessionEnded, sessionEndReason };
 }
 
-export function useAuthType(): AuthType | null {
-  // Delegate to useAuthTypeMetadata so the shared SWR key always holds the
-  // camelCase-mapped shape — a raw fetcher here would poison the cache for
-  // every other consumer of the key.
-  const { authTypeMetadata, isLoading, error } = useAuthTypeMetadata();
-
-  if (NEXT_PUBLIC_CLOUD_ENABLED) {
-    return AuthType.CLOUD;
-  }
-
-  if (error || isLoading) {
-    return null;
-  }
-
-  return authTypeMetadata?.authType ?? null;
+// Pass-through forwards the logged-in user's OAuth access token, so offer it
+// only when users authenticate with an OAuth-capable method (Google/OIDC).
+// SAML grants no OAuth token, so a SAML-only deployment must not enable it.
+export function useOAuthPassThroughEnabled(): boolean {
+  const { authTypeMetadata } = useAuthTypeMetadata();
+  return (
+    authTypeMetadata?.oauthEnabled === true ||
+    (authTypeMetadata?.ssoProviders ?? []).some(
+      (p) => p.providerType === "OIDC" || p.providerType === "GOOGLE_OAUTH"
+    )
+  );
 }
 
 export function useTokenRefresh(
   user: User | null,
-  authTypeMetadata: AuthTypeMetadata | undefined,
   authTypeMetadataLoading: boolean,
   onRefreshFail: () => Promise<void>
 ) {
-  const lastAttemptRef = useRef<number>(Date.now());
+  const [mountedAt] = useState(() => Date.now());
+  const lastAttemptRef = useRef<number>(mountedAt);
   const isFirstLoadRef = useRef(true);
 
   useEffect(() => {
-    // Wait for the first load to complete; don't wait on a persistent error —
-    // if metadata is unavailable we conservatively allow refresh so that BASIC
-    // sessions aren't silently killed by a transient /auth/type failure.
+    // Wait only for the initial metadata load. On persistent error we still
+    // refresh so a transient /auth/type failure cannot silently kill sessions.
     if (authTypeMetadataLoading) return;
 
-    if (
-      !user ||
-      user.id === NO_AUTH_USER_ID ||
-      user.is_anonymous_user ||
-      authTypeMetadata?.authType === AuthType.OIDC ||
-      authTypeMetadata?.authType === AuthType.SAML
-    ) {
+    if (!user || user.id === NO_AUTH_USER_ID || user.is_anonymous_user) {
       return;
     }
 
@@ -195,5 +220,5 @@ export function useTokenRefresh(
       clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [user, authTypeMetadata, authTypeMetadataLoading, onRefreshFail]);
+  }, [user, authTypeMetadataLoading, onRefreshFail]);
 }

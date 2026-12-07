@@ -26,6 +26,15 @@ class AccountType(str, PyEnum):
             AccountType.EXT_PERM_USER,
         )
 
+    def allows_password_login(self) -> bool:
+        """Whether this account type may sign in or reset with a password.
+
+        Service accounts authenticate only with their API key."""
+        return self.is_web_login() and self not in (
+            AccountType.SERVICE_ACCOUNT,
+            AccountType.ANONYMOUS,
+        )
+
 
 class GrantSource(str, PyEnum):
     """How a permission grant was created."""
@@ -73,6 +82,16 @@ class IndexingStatus(str, PyEnum):
         )
 
 
+class NotificationSeverity(str, PyEnum):
+    """How loud a notification renders: INFO stays in the bell popover,
+    WARNING and ERROR also surface in the banner queue. Declared in
+    ascending loudness."""
+
+    INFO = "info"
+    WARNING = "warning"
+    ERROR = "error"
+
+
 class PermissionSyncStatus(str, PyEnum):
     """Status enum for permission sync attempts"""
 
@@ -99,12 +118,81 @@ class PermissionSyncStatus(str, PyEnum):
         )
 
 
+class CCPairRunKind(str, PyEnum):
+    """A kind of run in a pair's run history."""
+
+    INDEXING = "indexing"
+    DOC_PERMISSION_SYNC = "doc_permission_sync"
+    GROUP_SYNC = "group_sync"
+    PRUNING = "pruning"
+    CHECKS = "checks"
+
+
+class CCPairRunStatusGroup(str, PyEnum):
+    """How the run history buckets the attempt statuses of every kind."""
+
+    RUNNING = "running"
+    # Queued, not started yet.
+    SCHEDULED = "scheduled"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELED = "canceled"
+
+
+class CCPairRunErrors(str, PyEnum):
+    """Runs by their document errors: some still open, all of them resolved,
+    or none at all."""
+
+    UNRESOLVED = "unresolved"
+    RESOLVED = "resolved"
+    NONE = "none"
+
+
+class IndexAttemptErrorResolvedReason(str, PyEnum):
+    """How an index attempt error closed."""
+
+    # A targeted re-index indexed the document.
+    RETRY = "retry"
+    # A later run indexed the document or closed the pair's entity errors
+    # clean, or a later run other than a Retry failed the document again.
+    LATER_RUN = "later_run"
+    # An admin resolved it. ``is_resolved`` stays false, since the poll cursor
+    # and Retry read it and still treat the error as open.
+    WITHOUT_RETRY = "without_retry"
+
+
+class IndexAttemptErrorOrder(str, PyEnum):
+    """How a pair's errors list orders its rows."""
+
+    # Newest first.
+    TIME = "time"
+    # Open, then resolved without retry, then closed by a run, a Retry or a
+    # legacy resolve, each newest first.
+    STATE = "state"
+
+
+class SyncEntityKind(str, PyEnum):
+    """What a permission sync failed to read: a user or a group."""
+
+    USER = "user"
+    GROUP = "group"
+
+
+class SyncAttemptErrorResolvedReason(str, PyEnum):
+    """How a sync attempt error closed."""
+
+    WITHOUT_RETRY = "without_retry"
+
+
 class PortAttemptStatus(str, PyEnum):
     NOT_STARTED = "NOT_STARTED"
     IN_PROGRESS = "IN_PROGRESS"
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
     CANCELED = "CANCELED"
+    # Auto-parked failing unit; non-terminal + non-settled so it blocks the swap until
+    # the operator resumes or skips.
+    PAUSED = "PAUSED"
 
     def is_terminal(self) -> bool:
         return self in {
@@ -115,6 +203,11 @@ class PortAttemptStatus(str, PyEnum):
 
     def is_successful(self) -> bool:
         return self == PortAttemptStatus.SUCCESS
+
+    def is_resting(self) -> bool:
+        # terminal + PAUSED: the owning task must stop, else a stall-failed-then-paused
+        # worker could drive a paused attempt back to SUCCESS
+        return self.is_terminal() or self == PortAttemptStatus.PAUSED
 
 
 class IndexingMode(str, PyEnum):
@@ -209,6 +302,25 @@ class IndexModelStatus(str, PyEnum):
         return self == IndexModelStatus.FUTURE
 
 
+class IndexReclaimStatus(str, PyEnum):
+    """Lifecycle of reclaiming a now-PAST index's data after a reindex-port.
+
+    PENDING: consented at reindex submit; waiting for the swap + port to drain.
+    SOAKING: the old index stopped being read; waiting out the retention window.
+    DELETING: deleting the old index's data (loops until count-verified empty).
+    RECLAIMED: terminal success — the old index's data is gone; the PAST row is kept
+        (not deleted) as the durable record that this index was reclaimed. Some rows
+        hold a shorter value for it; see IndexReclaimStatusType.
+    BLOCKED: parked after repeated failures; alerted, needs operator/cooldown revival.
+    """
+
+    PENDING = "PENDING"
+    SOAKING = "SOAKING"
+    DELETING = "DELETING"
+    RECLAIMED = "RECLAIMED"
+    BLOCKED = "BLOCKED"
+
+
 class ChatSessionSharedStatus(str, PyEnum):
     PUBLIC = "public"
     PRIVATE = "private"
@@ -241,18 +353,56 @@ class ConnectorCredentialPairStatus(str, PyEnum):
         return self in self.active_statuses()
 
 
+class ConnectorManageRole(str, PyEnum):
+    """A group's role on a cc-pair it manages. Editors change and delete the
+    configuration; Operators schedule and monitor indexing."""
+
+    EDITOR = "editor"
+    OPERATOR = "operator"
+
+
 class AccessType(str, PyEnum):
     PUBLIC = "public"
     PRIVATE = "private"
     SYNC = "sync"
+    # Perm sync, narrowed to members of the connector's data-access groups.
+    SYNC_RESTRICTED = "sync_restricted"
+    # Only the credential owner reads the documents; takes no groups. Distinct
+    # from PRIVATE with no groups.
+    PERSONAL = "personal"
+
+    def is_perm_synced(self) -> bool:
+        return self in (AccessType.SYNC, AccessType.SYNC_RESTRICTED)
+
+    @classmethod
+    def perm_synced_types(cls) -> list["AccessType"]:
+        return [cls.SYNC, cls.SYNC_RESTRICTED]
+
+    @classmethod
+    def data_access_types(cls) -> list["AccessType"]:
+        """Types whose data-access groups decide who may read the documents."""
+        return [cls.PRIVATE, cls.SYNC_RESTRICTED]
 
 
 class EmbeddingPrecision(str, PyEnum):
-    # matches vespa tensor type
-    # only support float / bfloat16 for now, since there's not a
-    # good reason to specify anything else
+    """Unused. Kept only because old Alembic migrations import it."""
+
     BFLOAT16 = "bfloat16"
     FLOAT = "float"
+
+
+class VectorQuantization(str, PyEnum):
+    """Scalar quantization of the stored vectors in the OpenSearch index.
+
+    Fewer bits per dimension use less memory but lower recall. It is part of
+    the index mapping, so a change needs a reindex into a new index.
+    """
+
+    NONE = "none"
+    # 4x less vector memory.
+    SCALAR_7_BIT = "scalar_7_bit"
+    # 32x less vector memory. Needs OpenSearch 3.6 or later.
+    SCALAR_1_BIT = "scalar_1_bit"
 
 
 class UserFileStatus(str, PyEnum):
@@ -265,10 +415,52 @@ class UserFileStatus(str, PyEnum):
     DELETING = "DELETING"
 
 
+class ChatArtifactIndexStatus(str, PyEnum):
+    """Where a published file's newest version stands in the search index.
+    INDEXED means its document holds that version. REMOVED means its chat is
+    deleted and it has no document; nothing indexes it again."""
+
+    PENDING = "PENDING"
+    INDEXED = "INDEXED"
+    FAILED = "FAILED"
+    REMOVED = "REMOVED"
+
+
 class ThemePreference(str, PyEnum):
     LIGHT = "light"
     DARK = "dark"
     SYSTEM = "system"
+
+
+class InterfaceFont(str, PyEnum):
+    """Font for interface text. Values match web/src/lib/appearance/preferences.ts."""
+
+    DEFAULT = "default"
+    SYSTEM = "system"
+    OPENDYSLEXIC = "opendyslexic"
+    ATKINSON = "atkinson"
+
+
+class ResponseFont(str, PyEnum):
+    """Font for chat response text: the interface font, or the default font."""
+
+    MATCH = "match"
+    DEFAULT = "default"
+
+
+class MotionPreference(str, PyEnum):
+    """Follow the OS reduced-motion setting, or always reduce motion. Values
+    match web/src/lib/appearance/preferences.ts."""
+
+    SYSTEM = "system"
+    REDUCED = "reduced"
+
+
+class PopupDismissal(str, PyEnum):
+    """Whether toasts close by themselves or stay until the user closes them."""
+
+    AUTO_DISMISS = "auto_dismiss"
+    STAY_ON_SCREEN = "stay_on_screen"
 
 
 class SupportedLanguage(str, PyEnum):
@@ -277,6 +469,24 @@ class SupportedLanguage(str, PyEnum):
     PT = "pt"
     FR = "fr"
     DE = "de"
+    JA = "ja"
+    ZH = "zh"
+    KO = "ko"
+    AR = "ar"
+
+
+# Prompts name the language in English so the model gets a word, not a code.
+SUPPORTED_LANGUAGE_ENGLISH_NAMES: dict[SupportedLanguage, str] = {
+    SupportedLanguage.EN: "English",
+    SupportedLanguage.ES: "Spanish",
+    SupportedLanguage.PT: "Portuguese",
+    SupportedLanguage.FR: "French",
+    SupportedLanguage.DE: "German",
+    SupportedLanguage.JA: "Japanese",
+    SupportedLanguage.ZH: "Simplified Chinese",
+    SupportedLanguage.KO: "Korean",
+    SupportedLanguage.AR: "Arabic",
+}
 
 
 class DefaultAppMode(str, PyEnum):
@@ -291,39 +501,38 @@ class SwitchoverType(str, PyEnum):
     INSTANT = "instant"
 
 
-class OpenSearchDocumentMigrationStatus(str, PyEnum):
-    """Status for Vespa to OpenSearch migration per document."""
-
-    PENDING = "pending"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    PERMANENTLY_FAILED = "permanently_failed"
-
-
-class OpenSearchTenantMigrationStatus(str, PyEnum):
-    """Status for tenant-level OpenSearch migration."""
-
-    PENDING = "pending"
-    COMPLETED = "completed"
-
-
 # Onyx Build Mode Enums
 class BuildSessionStatus(str, PyEnum):
+    """Lifecycle of a build session.
+
+    INITIALIZING: reserved identity committed; workspace/OpenCode setup is
+                  still reconciling (or was interrupted and is repairable).
+    ACTIVE:       workspace, config, and OpenCode session are usable.
+    IDLE:         sandbox slept; workspace must be restored before use.
+    FAILED:       initialization failed after the sandbox came up; the
+                  session identity is retained and repaired on retry.
+    """
+
+    INITIALIZING = "initializing"
     ACTIVE = "active"
     IDLE = "idle"
+    FAILED = "failed"
 
 
 class SessionOrigin(str, PyEnum):
     """How a BuildSession was created.
 
     INTERACTIVE: session started by a user in the Craft UI.
-    SCHEDULED:   session started by the scheduled-tasks executor (or any
-                 future non-interactive caller). Sessions with this origin
-                 are excluded from the Craft sidebar list.
+    SCHEDULED:   session started by the scheduled-tasks executor. Sessions
+                 with this origin are excluded from the Craft sidebar list.
+    SLACK:       session started by a Slack thread mention. Surfaces in
+                 Slack (and a future admin list), not the user sidebar.
+                 Excluded from the Craft sidebar list.
     """
 
     INTERACTIVE = "INTERACTIVE"
     SCHEDULED = "SCHEDULED"
+    SLACK = "SLACK"
 
 
 class SharingScope(str, PyEnum):
@@ -344,11 +553,31 @@ class ApprovalDecidedVia(str, PyEnum):
     USER = "USER"
     PRE_APPROVAL = "PRE_APPROVAL"
     SESSION_GRANT = "SESSION_GRANT"
+    # The action policy blocked the action when the user approved it.
+    POLICY = "POLICY"
+    # Approved for the rest of one chat VM command (`action_approval` only).
+    COMMAND_GRANT = "COMMAND_GRANT"
+
+
+class QuestionOutcome(str, PyEnum):
+    """How a question that the agent asked the user ended; `outcome IS NULL`
+    means it waits."""
+
+    ANSWERED = "ANSWERED"
+    CANCELLED = "CANCELLED"
+
+
+class QuestionAnsweredVia(str, PyEnum):
+    # The question's card, or a message that the user typed in the chat.
+    CARD = "CARD"
+    MESSAGE = "MESSAGE"
 
 
 class ScheduledTaskStatus(str, PyEnum):
     ACTIVE = "ACTIVE"
     PAUSED = "PAUSED"
+    # The rule has no more fires (COUNT or UNTIL). The task keeps its runs.
+    COMPLETED = "COMPLETED"
 
 
 class ScheduledTaskRunStatus(str, PyEnum):
@@ -358,14 +587,20 @@ class ScheduledTaskRunStatus(str, PyEnum):
     FAILED = "FAILED"
     SKIPPED = "SKIPPED"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    CANCELLED = "CANCELLED"
 
     def is_terminal(self) -> bool:
-        """Terminal statuses produce no further state transitions in V1."""
+        """Terminal statuses produce no further state transitions."""
         return self in (
             ScheduledTaskRunStatus.SUCCEEDED,
             ScheduledTaskRunStatus.FAILED,
             ScheduledTaskRunStatus.SKIPPED,
+            ScheduledTaskRunStatus.CANCELLED,
         )
+
+    def has_results(self) -> bool:
+        """The owner has something new to open in the run's chat."""
+        return self.is_terminal() or self is ScheduledTaskRunStatus.AWAITING_APPROVAL
 
 
 class ScheduledTaskTriggerSource(str, PyEnum):
@@ -379,24 +614,29 @@ class ScheduledTaskErrorClass(str, PyEnum):
     Every code path that writes ``error_class`` must use a member of
     this enum — the column is intentionally a closed set so dashboards
     and triage queries can pivot on a known vocabulary. For unexpected
-    runtime failures inside the agent drive, use ``AGENT_EXCEPTION``
-    and put the actual exception class name + message in
-    ``error_detail``.
+    runtime failures of the chat turn, use ``AGENT_EXCEPTION`` and put
+    the message in ``error_detail``. Older rows can hold Craft-era values.
     """
 
-    TASK_MISSING = "task_missing"
-    SANDBOX_WAKE_FAILED = "sandbox_wake_failed"
-    EXECUTOR_ERROR = "executor_error"
-    TIMEOUT = "timeout"
     STUCK = "stuck"
+    # The turn reached the chat deadline (CHAT_EXECUTION_TIMEOUT_S).
+    TIMEOUT = "timeout"
     AGENT_EXCEPTION = "agent_exception"
+    # CANCELLED runs: an approval that nobody answered, or a user Stop.
+    SUPERSEDED_BY_NEXT_FIRE = "superseded_by_next_fire"
+    APPROVAL_TIMEOUT = "approval_timeout"
+    # The owner hard-deleted the run's chat; the run keeps no chat id.
+    CHAT_DELETED = "chat_deleted"
+    # The owner is inactive or lost chat access; the task is paused.
+    OWNER_CANNOT_CHAT = "owner_cannot_chat"
+    RATE_LIMITED = "rate_limited"
+    USER_CANCELLED = "user_cancelled"
 
 
 class ScheduledTaskSkipReason(str, PyEnum):
     """Well-known values for ``ScheduledTaskRun.skip_reason``."""
 
     PRIOR_IN_FLIGHT = "prior_in_flight"
-    OWNER_CRAFT_DISABLED = "owner_craft_disabled"
 
 
 class SandboxStatus(str, PyEnum):
@@ -413,10 +653,6 @@ class SandboxStatus(str, PyEnum):
     def is_terminal(self) -> bool:
         """Check if sandbox is in a terminal state."""
         return self in (SandboxStatus.TERMINATED, SandboxStatus.FAILED)
-
-    def is_sleeping(self) -> bool:
-        """Check if sandbox is sleeping (pod terminated but can be restored)."""
-        return self == SandboxStatus.SLEEPING
 
 
 class ExternalAppType(str, PyEnum):
@@ -437,6 +673,7 @@ class ExternalAppType(str, PyEnum):
     GITHUB = "GITHUB"
     HUBSPOT = "HUBSPOT"
     NOTION = "NOTION"
+    ZENDESK = "ZENDESK"
     CUSTOM = "CUSTOM"
 
     @property
@@ -447,7 +684,7 @@ class ExternalAppType(str, PyEnum):
         return self is not ExternalAppType.CUSTOM
 
 
-class EndpointPolicy(str, PyEnum):
+class ActionPolicy(str, PyEnum):
     """What the egress layer does with an outbound request once it has been
     matched to an action of a connected external app."""
 
@@ -459,16 +696,28 @@ class EndpointPolicy(str, PyEnum):
 # Strictness ordering: higher = stricter. When one request matches several
 # actions, the strictest policy governs (sort/`max` with this key); readers
 # of a persisted `actions` list rely on `actions[0]` being the strictest.
-POLICY_SEVERITY: dict[EndpointPolicy, int] = {
-    EndpointPolicy.ALWAYS: 0,
-    EndpointPolicy.ASK: 1,
-    EndpointPolicy.DENY: 2,
+POLICY_SEVERITY: dict[ActionPolicy, int] = {
+    ActionPolicy.ALWAYS: 0,
+    ActionPolicy.ASK: 1,
+    ActionPolicy.DENY: 2,
 }
+
+
+class GatedAppKind(str, PyEnum):
+    """Which catalog a gated egress action belongs to.
+
+    The approval pipeline (matched actions, approval rows, per-tool policy,
+    pre-approvals, session grants) is shared across surfaces; this discriminates
+    whether the target id refers to an ``external_app`` or an ``mcp_server`` row,
+    since the two live in separate tables under a single approval flow.
+    """
+
+    EXTERNAL_APP = "EXTERNAL_APP"
+    MCP_SERVER = "MCP_SERVER"
 
 
 class PatType(str, PyEnum):
     USER = "USER"
-    CRAFT = "CRAFT"
 
 
 class ArtifactType(str, PyEnum):
@@ -478,6 +727,25 @@ class ArtifactType(str, PyEnum):
     IMAGE = "image"
     MARKDOWN = "markdown"
     EXCEL = "excel"
+    PDF = "pdf"
+    CSV = "csv"
+    CODE = "code"
+    DIRECTORY = "directory"
+    AUDIO = "audio"
+    VIDEO = "video"
+    ARCHIVE = "archive"
+    # Generic file type used when no specific type applies.
+    FILE = "file"
+
+
+class ReceiptStatus(str, PyEnum):
+    """Lifecycle of an external-action receipt. The full contract lives on
+    ActionReceipt."""
+
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
 
 
 class HierarchyNodeType(str, PyEnum):
@@ -515,12 +783,45 @@ class HierarchyNodeType(str, PyEnum):
     # Slack
     CHANNEL = "channel"
 
+    # Outlook
+    MAILBOX = "mailbox"
+
 
 class LLMModelFlowType(str, PyEnum):
+    """A capability of a model. Which model does a job is a ModelRole."""
+
     CHAT = "chat"
     VISION = "vision"
-    CONTEXTUAL_RAG = "contextual_rag"
     REASONING = "reasoning"
+    DECISION = "decision"
+    IMAGE_GENERATION = "image_generation"
+    STT = "stt"
+    TTS = "tts"
+
+
+class LLMProviderPurpose(str, PyEnum):
+    """The one section of AI Providers an llm_provider row serves. A chat row
+    holds chat, vision, reasoning and image models; a decision row only
+    decision models; a voice row only STT and TTS models. Two sections of one
+    vendor are two rows, each with its own key, name and access."""
+
+    CHAT = "chat"
+    DECISION = "decision"
+    VOICE = "voice"
+
+
+class ModelRole(str, PyEnum):
+    """A job the deployment gives one model, e.g. answering chats. The model's
+    capabilities (its LLMModelFlowType rows) must service the role; see
+    ROLE_REQUIREMENTS in onyx/db/llm.py."""
+
+    CHAT = "chat"
+    IMAGE_PROCESSING = "image_processing"
+    CHAT_NAMING = "chat_naming"
+    SEARCH_SELECTION = "search_selection"
+    IMAGE_GENERATION = "image_generation"
+    STT = "stt"
+    TTS = "tts"
 
 
 class HookPoint(str, PyEnum):
@@ -532,6 +833,11 @@ class HookPoint(str, PyEnum):
 class HookFailStrategy(str, PyEnum):
     HARD = "hard"  # exception propagates, pipeline aborts
     SOFT = "soft"  # log error, return original input, pipeline continues
+
+
+# Old values read as their new member. Remove "manage:skills" in the release after
+# the one that renamed it.
+LEGACY_PERMISSION_ALIASES: dict[str, str] = {"manage:skills": "manage:plugins"}
 
 
 class Permission(str, PyEnum):
@@ -555,6 +861,7 @@ class Permission(str, PyEnum):
     READ_DOCUMENT_SETS = "read:document_sets"
     READ_AGENTS = "read:agents"
     READ_USERS = "read:users"
+    READ_USER_GROUPS = "read:user_groups"
 
     # API-surface scopes — coarse, implied by basic/admin, used to scope PATs.
     READ_SEARCH = "read:search"
@@ -562,23 +869,24 @@ class Permission(str, PyEnum):
     WRITE_CHAT = "write:chat"
     READ_ADMIN = "read:admin"
     GENERATE_IMAGE = "generate:image"
+    USE_LLM_GATEWAY = "use:llm_gateway"
 
     # Add / Manage pairs
     ADD_AGENTS = "add:agents"
     MANAGE_AGENTS = "manage:agents"
     MANAGE_DOCUMENT_SETS = "manage:document_sets"
-    ADD_CONNECTORS = "add:connectors"
     MANAGE_CONNECTORS = "manage:connectors"
     MANAGE_LLMS = "manage:llms"
 
     # Toggle tokens
     READ_AGENT_ANALYTICS = "read:agent_analytics"
     MANAGE_ACTIONS = "manage:actions"
+    MANAGE_PLUGINS = "manage:plugins"
     READ_QUERY_HISTORY = "read:query_history"
     MANAGE_USER_GROUPS = "manage:user_groups"
     CREATE_USER_API_KEYS = "create:user_api_keys"
-    CREATE_SERVICE_ACCOUNT_API_KEYS = "create:service_account_api_keys"
-    CREATE_SLACK_DISCORD_BOTS = "create:slack_discord_bots"
+    MANAGE_SERVICE_ACCOUNT_API_KEYS = "manage:service_account_api_keys"
+    MANAGE_BOTS = "manage:bots"
 
     # Role scopes — a bundle token implying the surfaces a given machine
     # identity may use. PAT-only; never granted to a group/user.
@@ -591,6 +899,12 @@ class Permission(str, PyEnum):
     # directly in the permission_grant table.
     IMPLIED: ClassVar[frozenset[Permission]]
 
+    @classmethod
+    def _missing_(cls, value: object) -> Permission | None:
+        if isinstance(value, str) and value in LEGACY_PERMISSION_ALIASES:
+            return cls(LEGACY_PERMISSION_ALIASES[value])
+        return None
+
 
 Permission.IMPLIED = frozenset(
     {
@@ -598,13 +912,28 @@ Permission.IMPLIED = frozenset(
         Permission.READ_DOCUMENT_SETS,
         Permission.READ_AGENTS,
         Permission.READ_USERS,
+        Permission.READ_USER_GROUPS,
         Permission.READ_SEARCH,
         Permission.READ_CHAT,
         Permission.WRITE_CHAT,
         Permission.READ_ADMIN,
         Permission.GENERATE_IMAGE,
+        Permission.USE_LLM_GATEWAY,
     }
 )
+
+
+class PermissionAuthority(PyEnum):
+    """The authority a user holds for a permission, returned by has_permission.
+
+    GLOBAL: holds the token outright / admin — unrestricted. SCOPED: group
+    manager — only within managed groups. NONE: not authorized. A scoped grant
+    is group-qualified, so it can't be a flat bool; callers act on the kind.
+    """
+
+    GLOBAL = "global"
+    SCOPED = "scoped"
+    NONE = "none"
 
 
 class PersonaSharePermission(str, PyEnum):
@@ -616,8 +945,7 @@ class PersonaSharePermission(str, PyEnum):
 
 
 class SkillSharePermission(str, PyEnum):
-    """Level granted by a skill share row (user or group), or to the whole org
-    via `Skill.public_permission`."""
+    """Level granted by a plugin share row (user or group)."""
 
     EDITOR = "EDITOR"
     VIEWER = "VIEWER"
@@ -657,3 +985,282 @@ class SSOProviderType(str, PyEnum):
     GOOGLE_OAUTH = "GOOGLE_OAUTH"
     OIDC = "OIDC"
     SAML = "SAML"
+
+
+class SystemUsageAttribution(str, PyEnum):
+    ATTRIBUTED = "ATTRIBUTED"
+    UNATTRIBUTED = "UNATTRIBUTED"
+
+
+class UsageActorKind(str, PyEnum):
+    USER = "USER"
+    SYSTEM = "SYSTEM"
+
+
+class IncognitoRecordMode(str, PyEnum):
+    """What a workspace retains from an incognito chat.
+
+    Both modes keep the chat out of the owner's own history and refuse memory
+    writes. The mode governs what else the workspace may record. Every mode
+    meters usage, since token rate limits read those rows and incognito must
+    never become a quota-evasion route. Feature-off is deliberately not a
+    member: disabling incognito is an admin setting, never a mode pinned on a
+    session.
+
+    Values differ from member names here, so the column storing this passes
+    ``values_callable`` to persist the value rather than the default name.
+    """
+
+    # Content persists as an ordinary chat, hidden only from the owner's own
+    # surfaces (history, search, project lists).
+    FULL_HISTORY = "full_history"
+    # No conversation content is written to Postgres. Usage is still metered.
+    USAGE_ONLY = "usage_only"
+
+    @classmethod
+    def from_context_value(cls, value: str | None) -> "IncognitoRecordMode | None":
+        """None outside incognito. Unknown values fail closed to USAGE_ONLY."""
+        if value is None:
+            return None
+        try:
+            return cls(value)
+        except ValueError:
+            return cls.USAGE_ONLY
+
+    @property
+    def persists_content(self) -> bool:
+        """Whether conversation content may be written to chat_message rows.
+
+        Content-free modes still write the rows, with empty text and real
+        token counts. False means content is never written, not
+        written-and-hidden: deletion is not atomic across WAL, replicas,
+        and backups.
+        """
+        return self is IncognitoRecordMode.FULL_HISTORY
+
+    @property
+    def emits_external_traces(self) -> bool:
+        """Whether spans may reach external trace processors.
+
+        Redacting a payload still sends a request to a destination the trust
+        boundary denies, so suppression is total rather than scrubbed. Internal
+        spans always run: the usage ledger is a tracing processor consuming
+        them, so metering needs no egress.
+        """
+        return self is IncognitoRecordMode.FULL_HISTORY
+
+    @property
+    def fires_hooks(self) -> bool:
+        """Whether the query-processing hook may run.
+
+        The hook ships the raw query and the user's email to a customer-
+        configured endpoint before persistence, which the trust boundary denies
+        for anything but a fully-recorded chat.
+        """
+        return self is IncognitoRecordMode.FULL_HISTORY
+
+
+def record_mode_persists_content(mode: IncognitoRecordMode | None) -> bool:
+    """None is an ordinary chat, which always persists content."""
+    return mode is None or mode.persists_content
+
+
+class CapabilityCheckTrigger(str, PyEnum):
+    """What initiated a capability-check run."""
+
+    MANUAL = "manual"
+    CREDENTIAL_CREATED = "credential_created"
+    # Recorded from the blocking validation at cc-pair creation/swap time.
+    CC_PAIR_VALIDATION = "cc_pair_validation"
+    # Recorded from the blocking validation at indexing-run start.
+    INDEXING_ATTEMPT = "indexing_attempt"
+    # Recorded from the blocking validation at doc-permission-sync run start.
+    PERM_SYNC_ATTEMPT = "perm_sync_attempt"
+    # Recorded from the validation that applies an edit to an existing cc-pair.
+    CONNECTOR_CONFIG_UPDATE = "connector_config_update"
+    # The beat re-ran a pair's checks on its connector's check frequency.
+    SCHEDULED = "scheduled"
+
+
+class CapabilityCheckRunStatus(str, PyEnum):
+    """How one run in a pair's check history ended. FAILED means a required,
+    applicable check failed; other failures leave the run PASSED."""
+
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    FAILED_TO_RUN = "failed_to_run"
+
+
+class CapabilityReportRunStatus(str, PyEnum):
+    """Lifecycle of one persisted capability-report row.
+
+    Kept separate from the report payload so the last COMPLETED report stays
+    readable while a re-run is RUNNING.
+    """
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED_TO_RUN = "failed_to_run"
+
+
+class MarketplaceKind(str, PyEnum):
+    """Where a plugin comes from. A marketplace grants no access."""
+
+    # One "My uploads" for each user.
+    USER_UPLOADS = "user_uploads"
+    # One for each tenant. A plugin here is published to the organization.
+    ORGANIZATION_LIBRARY = "organization_library"
+    GITHUB = "github"
+
+
+class PluginPublishingPolicy(str, PyEnum):
+    """The admin Publishing setting. It governs owners and editors; an
+    organization-wide plugin manager always publishes at once."""
+
+    OPEN = "OPEN"
+    REQUIRES_REVIEW = "REQUIRES_REVIEW"
+    OFF = "OFF"
+
+
+class PluginInstallationPolicy(str, PyEnum):
+    """Install setting of a plugin, a group override or a marketplace default.
+    A marketplace default cannot be REQUIRED."""
+
+    REQUIRED = "REQUIRED"
+    DEFAULT = "DEFAULT"
+    AVAILABLE = "AVAILABLE"
+    NOT_AVAILABLE = "NOT_AVAILABLE"
+
+
+class IntegrationKind(str, PyEnum):
+    MCP = "mcp"
+    # An HTTP API: an OpenAPI custom tool or an external app.
+    API = "api"
+
+
+class ApiAppType(str, PyEnum):
+    REST = "rest"
+    GRAPHQL = "graphql"
+
+
+class IntegrationAuthMode(str, PyEnum):
+    NONE = "none"
+    # One connection for the organization.
+    SHARED = "shared"
+    # One connection for each user.
+    INDIVIDUAL = "individual"
+
+
+class IntegrationAuthMethod(str, PyEnum):
+    OAUTH2 = "oauth2"
+    API_KEY = "api_key"
+    # Onyx sends the user's own Onyx login token.
+    ONYX_LOGIN = "onyx_login"
+    MANAGED = "managed"
+    # Onyx gets its own token with the OAuth client credentials grant.
+    CLIENT_CREDENTIALS = "client_credentials"
+
+
+class IntegrationActionSource(str, PyEnum):
+    """Where an integration_action row comes from. A sync from that source
+    rewrites it."""
+
+    # The tool list of an MCP server.
+    MCP = "mcp"
+    # An operation of an OpenAPI spec.
+    OPENAPI = "openapi"
+    # A query or mutation root field of a GraphQL schema.
+    GRAPHQL = "graphql"
+    # The action catalog of a built-in external app, in code.
+    EXTERNAL_APP = "external_app"
+
+
+class IntegrationOAuthProviderMode(str, PyEnum):
+    # Provider code owns the endpoints (a built-in external app).
+    PRESET = "preset"
+    # The admin entered the endpoints.
+    MANUAL = "manual"
+    # MCP auto-discovery, with dynamic client registration or CIMD.
+    DISCOVERY = "discovery"
+
+
+class IntegrationConnectionStatus(str, PyEnum):
+    CONNECTED = "connected"
+    NEEDS_RECONNECT = "needs_reconnect"
+
+
+class IntegrationLegacyFormat(str, PyEnum):
+    """The old secret format that the integration tables migration copied
+    as it was (``legacy_format``)."""
+
+    # mcp_connection_config.config
+    MCP_CONFIG = "mcp_config"
+    # external_app.organization_credentials
+    EXTERNAL_APP_ORG = "external_app_org"
+    # external_app_user_credential.user_credentials
+    EXTERNAL_APP_USER = "external_app_user"
+    # oauth_user_token.token_data
+    OAUTH_USER_TOKEN = "oauth_user_token"
+    # tool.custom_headers, plain JSON
+    TOOL_HEADERS = "tool_headers"
+
+
+class IntegrationActionPolicyValue(str, PyEnum):
+    ALLOW = "allow"
+    AUTO = "auto"
+    ASK = "ask"
+    BLOCKED = "blocked"
+
+
+class ConnectorEventType(str, PyEnum):
+    """What an inbound connector event says happened to one document."""
+
+    UPSERT = "upsert"
+    DELETE = "delete"
+
+
+class ConnectorEventStatus(str, PyEnum):
+    """Lifecycle of one row in `connector_event_inbox`.
+
+    IN_PROGRESS means an index attempt has claimed the row. The next run of the
+    same pair settles it against that attempt's outcome.
+    """
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class UsageType(str, PyEnum):
+    """What a tenant usage limit counts."""
+
+    LLM_COST = "llm_cost_cents"
+    CHUNKS_INDEXED = "chunks_indexed"
+    API_CALLS = "api_calls"
+    NON_STREAMING_API_CALLS = "non_streaming_api_calls"
+    # Images the chat image tool generated for one user.
+    IMAGE_GENERATIONS = "image_generations"
+    # Wall-clock seconds the tenant's chat sandboxes (VMs or containers) ran.
+    SANDBOX_SECONDS = "sandbox_seconds"
+    MESSAGES = "messages"
+    DEEP_RESEARCH_RUNS = "deep_research_runs"
+    CONNECTORS = "connectors"
+    # Bytes of the files users and admins uploaded: chat and project files,
+    # and File connector uploads.
+    STORAGE_BYTES = "storage_bytes"
+    MCP_SERVERS = "mcp_servers"
+    # Custom APIs: OpenAPI (and REST without a spec) and GraphQL integrations.
+    CUSTOM_APIS = "custom_apis"
+
+
+class WindowAnchor(str, PyEnum):
+    """What a limit's periods follow."""
+
+    # The same periods for every tenant. With the default
+    # USAGE_LIMIT_WINDOW_SECONDS, the calendar week from Monday 00:00 UTC.
+    CALENDAR = "calendar"
+    # Periods start at the tenant's trial start. With a 7-day length: days 1-7,
+    # then days 8-14, and so on. With no length: one period for the whole trial.
+    TENANT_START = "tenant_start"

@@ -6,8 +6,8 @@ one of two kinds —
 - ``SeededBuiltInProvider``: a plain built-in skill whose ``skill`` rows are
   owned by Alembic migrations.
 - ``ExternalAppBuiltInProvider``: a built-in skill backed by a connectable
-  ``ExternalAppType``; rows are created on demand when an admin connects the app
-  (``onyx.db.external_app.create_external_app``).
+  ``ExternalAppType``; rows are created on demand when an admin adds the app
+  (``onyx.db.external_app.associate_built_in_skill__no_commit``).
 
 Both render through the identical disk-backed push path; the kind only governs
 how the ``skill`` row comes to exist and whether an ``app_type`` connects to it.
@@ -20,41 +20,89 @@ or external app is a single ``_REGISTRY`` entry plus its on-disk
 ``builtin/<skill_id>/`` directory.
 """
 
-import re
-from collections.abc import Callable
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from functools import cache
 from pathlib import Path
-from typing import Final
-from typing import Literal
+from typing import Final, Literal
 
-from pydantic import BaseModel
-from pydantic import computed_field
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import model_validator
+from pydantic import BaseModel, ConfigDict, computed_field, model_validator
 from sqlalchemy.orm import Session
 
+from onyx.configs.sandbox_configs import ENABLE_BROWSER
 from onyx.db.enums import ExternalAppType
 from onyx.image_gen.generation import is_image_generation_configured
-from onyx.server.features.build.configs import ENABLE_BROWSER
+from onyx.skills.metadata import SKILLS_DIR, parse_skill_document
+from onyx.skills.models import SkillName, SkillUsage
 
 # On-disk root for built-in skill content (one ``<skill_id>/`` dir each). Pushed
 # to sandboxes at session setup; not baked into the sandbox image.
 BUILTIN_SKILLS_PATH: Final[Path] = Path(__file__).parent / "builtin"
 
-# Slug grammar shared with custom bundle slugs (bundle.py imports this).
-SKILL_SLUG_PATTERN: Final[str] = r"^[a-z][a-z0-9-]{0,63}$"
-SLUG_REGEX: Final[re.Pattern[str]] = re.compile(SKILL_SLUG_PATTERN)
+
+def iter_builtin_skill_files(source_dir: Path) -> Iterator[Path]:
+    """Yield source files, excluding hidden paths and Python caches."""
+    for path in sorted(source_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(
+            part == "__pycache__" or part.startswith(".")
+            for part in path.relative_to(source_dir).parts
+        ):
+            continue
+        yield path
 
 
 def _always_available(_: Session) -> bool:
     return True
 
 
+class BuiltInPluginSkill(BaseModel):
+    """``path`` is "" for a one-skill built-in, else ``skills/<folder>``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str
+    name: str
+    description: str
+
+
+@cache
+def _plugin_skills(source_dir: Path) -> tuple[BuiltInPluginSkill, ...]:
+    for root in (source_dir / "SKILL.md", source_dir / "SKILL.md.template"):
+        if root.is_file():
+            document = parse_skill_document(
+                root.read_bytes(), directory_name=source_dir.name
+            )
+            return (
+                BuiltInPluginSkill(
+                    path="",
+                    name=source_dir.name,
+                    description=document.metadata.description,
+                ),
+            )
+    skills: list[BuiltInPluginSkill] = []
+    skills_dir = source_dir / SKILLS_DIR
+    for folder in sorted(skills_dir.iterdir()) if skills_dir.is_dir() else ():
+        skill_md = folder / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        document = parse_skill_document(
+            skill_md.read_bytes(), directory_name=folder.name
+        )
+        skills.append(
+            BuiltInPluginSkill(
+                path=f"{SKILLS_DIR}/{folder.name}",
+                name=document.metadata.name,
+                description=document.metadata.description,
+            )
+        )
+    return tuple(skills)
+
+
 class BuiltInSkillDefinition(BaseModel):
     """Runtime behavior for one built-in skill (the resolved view a provider
-    produces). ``built_in_skill_id`` is the stable identifier, seeded slug, and
-    on-disk directory name under ``BUILTIN_SKILLS_PATH`` — which fully
+    produces). ``built_in_skill_id`` is the stable identifier and on-disk
+    directory name under ``BUILTIN_SKILLS_PATH`` — which fully
     determines ``source_dir`` and ``has_template``, so both are computed.
 
     ``extra="forbid"`` makes a stray ``source_dir=`` (e.g. an old test trying to
@@ -64,7 +112,7 @@ class BuiltInSkillDefinition(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    built_in_skill_id: str = Field(pattern=SKILL_SLUG_PATTERN)
+    built_in_skill_id: SkillName
     is_available: Callable[[Session], bool] = _always_available
     unavailable_reason: str | None = None
 
@@ -72,6 +120,10 @@ class BuiltInSkillDefinition(BaseModel):
     @property
     def source_dir(self) -> Path:
         return BUILTIN_SKILLS_PATH / self.built_in_skill_id
+
+    @property
+    def skills(self) -> tuple[BuiltInPluginSkill, ...]:
+        return _plugin_skills(self.source_dir)
 
     @computed_field
     @property
@@ -81,13 +133,12 @@ class BuiltInSkillDefinition(BaseModel):
 
 
 class BuiltInProvider(BaseModel):
-    """Base registry entry. ``skill_id`` doubles as the slug and on-disk dir
-    name, validated here so a bad entry fails at import."""
+    """Base registry entry with a validated canonical name and directory."""
 
     model_config = ConfigDict(frozen=True)
 
     kind: str
-    skill_id: str = Field(pattern=SKILL_SLUG_PATTERN)
+    skill_id: SkillName
     is_available: Callable[[Session], bool] = _always_available
     unavailable_reason: str | None = None
 
@@ -142,7 +193,13 @@ class BuiltInSkillRegistry:
         for provider in provider_list:
             if provider.skill_id in definitions:
                 raise ValueError(f"Duplicate built-in skill_id: {provider.skill_id!r}")
-            definitions[provider.skill_id] = provider.to_definition()
+            definition = provider.to_definition()
+            if not definition.skills:
+                raise ValueError(
+                    f"Built-in {provider.skill_id!r} has no SKILL.md at its root "
+                    f"or in {SKILLS_DIR}/<name>/"
+                )
+            definitions[provider.skill_id] = definition
 
             if isinstance(provider, ExternalAppBuiltInProvider):
                 existing = external_app_skill_ids.get(provider.app_type)
@@ -197,6 +254,9 @@ _REGISTRY: Final = BuiltInSkillRegistry(
             skill_id="hubspot", app_type=ExternalAppType.HUBSPOT
         ),
         ExternalAppBuiltInProvider(skill_id="notion", app_type=ExternalAppType.NOTION),
+        ExternalAppBuiltInProvider(
+            skill_id="zendesk", app_type=ExternalAppType.ZENDESK
+        ),
     )
 )
 
@@ -215,6 +275,31 @@ EXTERNAL_APP_SKILL_ID_TO_APP_TYPE: Final[dict[str, ExternalAppType]] = {
     skill_id: app_type for app_type, skill_id in EXTERNAL_APP_BUILT_IN_SKILL_IDS.items()
 }
 
-# Named handles so callers avoid bare slug literals.
-COMPANY_SEARCH: Final[BuiltInSkillDefinition] = BUILT_IN_SKILLS["company-search"]
+
+@cache
+def built_in_skills_usage() -> SkillUsage:
+    """Size and file count of every built-in skill's packaged sources, read
+    once on first use. The write limit counts all of them for every user. A
+    template stands for the SKILL.md rendered from it."""
+    paths = [
+        path
+        for definition in BUILT_IN_SKILLS.values()
+        for path in iter_builtin_skill_files(definition.source_dir)
+    ]
+    return SkillUsage(
+        bytes=sum(path.stat().st_size for path in paths), files=len(paths)
+    )
+
+
+# Built-ins that left the registry. Their skill rows stay stored and are hidden.
+RETIRED_BUILT_IN_SKILL_IDS: Final[frozenset[str]] = frozenset({"craft-documentation"})
+
+
+# Each must run in the chat VM without Onyx API access and have no template:
+# every chat VM gets the same files. Chats browse with the browser tools
+# (browser_tools.py), not the browser skill.
+CHAT_BUILT_IN_SKILL_IDS: Final[frozenset[str]] = frozenset({"pptx"})
+
+
+# Named handles so callers avoid bare identity literals.
 SLACK: Final[BuiltInSkillDefinition] = BUILT_IN_SKILLS["slack"]

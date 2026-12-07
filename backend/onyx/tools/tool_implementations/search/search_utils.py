@@ -2,21 +2,23 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import TypeVar
 
-from onyx.context.search.models import ContextExpansionType
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import InferenceChunk
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.utils import inference_section_from_chunks
-from onyx.document_index.interfaces_new import DocumentIndex
-from onyx.document_index.interfaces_new import DocumentSectionRequest
-from onyx.document_index.vespa.shared_utils.utils import (
-    replace_invalid_doc_id_characters,
+from onyx.access.access import censor_chunks_for_user
+from onyx.context.search.models import (
+    ContextExpansionType,
+    IndexFilters,
+    InferenceChunk,
+    InferenceSection,
 )
+from onyx.context.search.utils import inference_section_from_chunks
+from onyx.db.models import User
+from onyx.document_index.interfaces import DocumentIndex, DocumentSectionRequest
 from onyx.llm.interfaces import LLM
 from onyx.prompts.prompt_utils import clean_up_source
 from onyx.secondary_llm_flows.document_filter import classify_section_relevance
-from onyx.tools.tool_implementations.search.constants import FULL_DOC_NUM_CHUNKS_AROUND
-from onyx.tools.tool_implementations.search.constants import RRF_K_VALUE
+from onyx.tools.tool_implementations.search.constants import (
+    FULL_DOC_NUM_CHUNKS_AROUND,
+    RRF_K_VALUE,
+)
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -31,6 +33,22 @@ def weighted_reciprocal_rank_fusion(
     id_extractor: Callable[[T], str],
     k: int = RRF_K_VALUE,
 ) -> list[T]:
+    """The items of `weighted_reciprocal_rank_fusion_with_scores`, without
+    their scores."""
+    return [
+        item
+        for item, _ in weighted_reciprocal_rank_fusion_with_scores(
+            ranked_results, weights, id_extractor, k
+        )
+    ]
+
+
+def weighted_reciprocal_rank_fusion_with_scores(
+    ranked_results: list[list[T]],
+    weights: list[float],
+    id_extractor: Callable[[T], str],
+    k: int = RRF_K_VALUE,
+) -> list[tuple[T, float]]:
     """
     Merge multiple ranked result lists using weighted Reciprocal Rank Fusion (RRF).
 
@@ -52,14 +70,15 @@ def weighted_reciprocal_rank_fusion(
            Typical values are 50-60. Lower values give more weight to top results.
 
     Returns:
-        List of items sorted by their weighted RRF score in descending order.
-        Each unique item appears only once, even if it was in multiple input lists.
+        List of items with their weighted RRF scores, sorted by score in
+        descending order. Each unique item appears only once, even if it was
+        in multiple input lists.
 
     Example:
         >>> results1 = [doc_a, doc_b, doc_c]  # Semantic search results
         >>> results2 = [doc_c, doc_a, doc_d]  # Keyword search results
         >>> weights = [1.2, 1.0]  # Semantic query weighted higher
-        >>> merged = weighted_reciprocal_rank_fusion(
+        >>> merged = weighted_reciprocal_rank_fusion_with_scores(
         ...     [results1, results2],
         ...     weights,
         ...     lambda doc: doc.document_id
@@ -81,7 +100,9 @@ def weighted_reciprocal_rank_fusion(
     id_to_source_rank: dict[str, int] = {}
 
     # Compute weighted RRF scores
-    for source_idx, (result_list, weight) in enumerate(zip(ranked_results, weights)):
+    for source_idx, (result_list, weight) in enumerate(
+        zip(ranked_results, weights, strict=True)
+    ):
         for rank, item in enumerate(result_list, start=1):
             item_id = id_extractor(item)
 
@@ -108,7 +129,7 @@ def weighted_reciprocal_rank_fusion(
             id_to_source_index[id],  # Tertiary: round-robin by cycling through sources
         ),
     )
-    return [id_to_item[item_id] for item_id in sorted_ids]
+    return [(id_to_item[item_id], rrf_scores[item_id]) for item_id in sorted_ids]
 
 
 def section_to_dict(section: InferenceSection, section_num: int) -> dict:
@@ -129,6 +150,7 @@ def section_to_dict(section: InferenceSection, section_num: int) -> dict:
 def _retrieve_adjacent_chunks(
     section: InferenceSection,
     document_index: DocumentIndex,
+    user: User,
     num_chunks_above: int,
     num_chunks_below: int,
 ) -> tuple[list[InferenceChunk], list[InferenceChunk]]:
@@ -137,6 +159,7 @@ def _retrieve_adjacent_chunks(
     Args:
         section: The InferenceSection to get adjacent chunks for
         document_index: The document index to query
+        user: The user the adjacent chunks are censored for
         num_chunks_above: Number of chunks to retrieve above the section
         num_chunks_below: Number of chunks to retrieve below the section
 
@@ -146,8 +169,7 @@ def _retrieve_adjacent_chunks(
     # Get the document_id and chunk range from the section
     document_id = section.center_chunk.document_id
 
-    # The document fetching already enforced permissions
-    # the expansion does not need to do this unless it's for performance reasons
+    # Chunks share their document's ACL, which the section's search already enforced.
     filters = IndexFilters(access_control_list=None)
 
     # Find the min and max chunk_id in the section
@@ -164,7 +186,7 @@ def _retrieve_adjacent_chunks(
         above_max = min_chunk_id - 1
 
         above_request = DocumentSectionRequest(
-            document_id=replace_invalid_doc_id_characters(document_id),
+            document_id=document_id,
             min_chunk_ind=above_min,
             max_chunk_ind=above_max,
         )
@@ -186,7 +208,7 @@ def _retrieve_adjacent_chunks(
         below_max = max_chunk_id + num_chunks_below
 
         below_request = DocumentSectionRequest(
-            document_id=replace_invalid_doc_id_characters(document_id),
+            document_id=document_id,
             min_chunk_ind=below_min,
             max_chunk_ind=below_max,
         )
@@ -202,7 +224,12 @@ def _retrieve_adjacent_chunks(
         except Exception as e:
             logger.warning("Failed to retrieve chunks below section: %s", e)
 
-    return chunks_above, chunks_below
+    # One censoring pass for both sides keeps it to one permission lookup.
+    censored = censor_chunks_for_user(chunks_above + chunks_below, user)
+    return (
+        [chunk for chunk in censored if chunk.chunk_id < min_chunk_id],
+        [chunk for chunk in censored if chunk.chunk_id > max_chunk_id],
+    )
 
 
 def merge_overlapping_sections(
@@ -238,7 +265,7 @@ def merge_overlapping_sections(
     merged_sections: dict[tuple[str, int], InferenceSection] = {}
 
     # Process each document's sections
-    for doc_id, doc_section_list in doc_sections.items():
+    for doc_section_list in doc_sections.values():
         if not doc_section_list:
             continue
 
@@ -348,12 +375,40 @@ def merge_overlapping_sections(
     return result
 
 
+def expand_section_with_neighbors(
+    section: InferenceSection,
+    document_index: DocumentIndex,
+    user: User,
+    num_chunks: int,
+) -> InferenceSection:
+    """Add up to `num_chunks` chunks on each side of the section, read from
+    the index and censored for `user`. Makes no relevance call."""
+    if num_chunks == 0:
+        return section
+    chunks_above, chunks_below = _retrieve_adjacent_chunks(
+        section=section,
+        document_index=document_index,
+        user=user,
+        num_chunks_above=num_chunks,
+        num_chunks_below=num_chunks,
+    )
+    return (
+        inference_section_from_chunks(
+            center_chunk=section.center_chunk,
+            chunks=chunks_above + section.chunks + chunks_below,
+        )
+        or section
+    )
+
+
 def expand_section_with_context(
     section: InferenceSection,
     user_query: str,
     llm: LLM,
     document_index: DocumentIndex,
+    user: User,
     expand_override: bool = False,
+    enforce_llm_input_budget: bool = False,
 ) -> InferenceSection | None:
     """Use LLM to classify section relevance and return expanded section with appropriate context.
 
@@ -368,6 +423,7 @@ def expand_section_with_context(
         search_query: The user's search query
         llm: LLM instance to use for classification
         document_index: Document index for retrieving adjacent chunks
+        user: The user the adjacent chunks are censored for
         expand_override: If True, skip LLM classification and use FULL_DOCUMENT expansion
 
     Returns:
@@ -385,6 +441,7 @@ def expand_section_with_context(
         chunks_above_for_prompt, chunks_below_for_prompt = _retrieve_adjacent_chunks(
             section=section,
             document_index=document_index,
+            user=user,
             num_chunks_above=2,
             num_chunks_below=2,
         )
@@ -409,6 +466,7 @@ def expand_section_with_context(
             llm=llm,
             section_above_text=section_above_text,
             section_below_text=section_below_text,
+            enforce_llm_input_budget=enforce_llm_input_budget,
         )
 
     # Now build the expanded section based on classification
@@ -445,7 +503,7 @@ def expand_section_with_context(
             chunks=all_chunks,
         )
 
-        return expanded_section if expanded_section else section
+        return expanded_section or section
 
     elif classification == ContextExpansionType.FULL_DOCUMENT:
         # Fetch 5 chunks above and below (optimal single retrieval)
@@ -460,30 +518,12 @@ def expand_section_with_context(
                 section.center_chunk.semantic_identifier,
             )
 
-        chunks_above_full, chunks_below_full = _retrieve_adjacent_chunks(
+        return expand_section_with_neighbors(
             section=section,
             document_index=document_index,
-            num_chunks_above=FULL_DOC_NUM_CHUNKS_AROUND,
-            num_chunks_below=FULL_DOC_NUM_CHUNKS_AROUND,
+            user=user,
+            num_chunks=FULL_DOC_NUM_CHUNKS_AROUND,
         )
-
-        # Combine all chunks: 5 above + section + 5 below
-        all_chunks = chunks_above_full + section.chunks + chunks_below_full
-
-        if not all_chunks:
-            logger.warning(
-                "No chunks found for full document context expansion: %s",
-                section.center_chunk.semantic_identifier,
-            )
-            return section
-
-        # Create new InferenceSection with full context
-        expanded_section = inference_section_from_chunks(
-            center_chunk=section.center_chunk,
-            chunks=all_chunks,
-        )
-
-        return expanded_section if expanded_section else section
 
     else:
         # Unknown classification - default to returning original section

@@ -18,26 +18,27 @@ import http.client
 import socket
 import threading
 import time
-from collections.abc import Callable
-from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler
-from http.server import ThreadingHTTPServer
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from uuid import UUID
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from mitmproxy import http as mitm_http
 from mitmproxy.options import Options
 from mitmproxy.tools.dump import DumpMaster
 
-from onyx.sandbox_proxy.addons import gate
-from onyx.sandbox_proxy.addons.gate import _IdentityResolver
+from onyx.sandbox_proxy import destination_policy
 from onyx.sandbox_proxy.addons.gate import GateAddon
 from onyx.sandbox_proxy.credential_injection import CredentialInjectionDispatcher
-from onyx.sandbox_proxy.identity import ResolvedSandbox
+from onyx.sandbox_proxy.destination_policy import (
+    UpstreamEventLoop,
+    parse_destination_policy,
+)
 from onyx.sandbox_proxy.request_evaluator import RequestEvaluator
+from onyx.sandbox_proxy.sandbox_identity.models import ResolvedSandbox
+from onyx.sandbox_proxy.sandbox_identity.resolution import SandboxIdentityResolver
 
 # Inter-chunk delay on the upstream. The whole stream takes
 # `(_CHUNK_COUNT - 1) * _CHUNK_DELAY_S`, during which a streamed client must
@@ -93,7 +94,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
-class _StubResolver(_IdentityResolver):
+class _StubResolver(SandboxIdentityResolver):
     """Resolves any source IP to one sandbox so the request is forwarded."""
 
     def resolve_sandbox(self, src_ip: str) -> ResolvedSandbox:  # noqa: ARG002
@@ -105,7 +106,7 @@ class _StubResolver(_IdentityResolver):
             sandbox_ip="127.0.0.1",
         )
 
-    def resolve_session_by_id(
+    def resolve_chat_session(
         self,
         session_id: UUID,  # noqa: ARG002
         user_id: UUID,  # noqa: ARG002
@@ -122,6 +123,7 @@ class _NonGatingMatcher(RequestEvaluator):
         request: mitm_http.Request,  # noqa: ARG002
         tenant_id: str,  # noqa: ARG002
         user_id: UUID,  # noqa: ARG002
+        session_tag: UUID | None = None,  # noqa: ARG002
     ) -> None:
         return None
 
@@ -166,7 +168,9 @@ def _allow_loopback_egress(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests route through 127.0.0.1 (loopback = internal), which the egress
     guard correctly blocks in production. They exercise response streaming, not the
     egress boundary, so bypass the guard here."""
-    monkeypatch.setattr(gate, "destination_is_blocked", lambda _host, _port: False)
+    monkeypatch.setattr(
+        destination_policy, "is_internal", lambda _config, _address: False
+    )
 
 
 def _start_proxy(
@@ -178,6 +182,7 @@ def _start_proxy(
     mitmproxy binds it), so it's resilient under parallel test runs.
     """
     gate = GateAddon(
+        destination_policy=parse_destination_policy(""),
         identity=_StubResolver(),
         request_evaluator=_NonGatingMatcher(),
         cache_factory=_unused_factory,
@@ -192,7 +197,11 @@ def _start_proxy(
         holder: dict[str, Any] = {}
         ready = threading.Event()
 
-        async def _amain(bind_port: int) -> None:
+        async def _amain(
+            bind_port: int,
+            holder: dict[str, Any] = holder,
+            ready: threading.Event = ready,
+        ) -> None:
             options = Options(
                 listen_host="127.0.0.1",
                 listen_port=bind_port,
@@ -207,11 +216,16 @@ def _start_proxy(
             await master.run()
 
         thread = threading.Thread(
-            target=lambda p=port: asyncio.run(_amain(p)), daemon=True
+            target=lambda p=port: asyncio.run(
+                _amain(p), loop_factory=UpstreamEventLoop
+            ),
+            daemon=True,
         )
         thread.start()
 
-        def _stop() -> None:
+        def _stop(
+            holder: dict[str, Any] = holder, thread: threading.Thread = thread
+        ) -> None:
             loop = holder.get("loop")
             master = holder.get("master")
             if loop is not None and master is not None:

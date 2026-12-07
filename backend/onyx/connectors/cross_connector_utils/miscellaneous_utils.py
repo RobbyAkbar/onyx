@@ -1,35 +1,23 @@
 import re
-from collections.abc import Callable
-from collections.abc import Iterator
-from datetime import datetime
-from datetime import timezone
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
-from typing import TypeVar
-from urllib.parse import urljoin
-from urllib.parse import urlparse
+from typing import Any, TypeVar
+from urllib.parse import urljoin, urlparse
 
 import requests
 from dateutil.parser import parse
 
 from onyx.configs.app_configs import CONNECTOR_LOCALHOST_OVERRIDE
-from onyx.configs.constants import DocumentSource
-from onyx.configs.constants import IGNORE_FOR_QA
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import OnyxMetadata
+from onyx.configs.constants import IGNORE_FOR_QA, DocumentSource
+from onyx.connectors.models import BasicExpertInfo, OnyxMetadata
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
 from onyx.utils.text_processing import is_valid_email
 
 T = TypeVar("T")
 U = TypeVar("U")
 logger = setup_logger()
-
-
-def datetime_to_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-
-    return dt.astimezone(timezone.utc)
 
 
 def time_str_to_utc(datetime_str: str) -> datetime:
@@ -77,7 +65,8 @@ def datetime_from_utc_timestamp(timestamp: int) -> datetime:
 
 def basic_expert_info_representation(info: BasicExpertInfo) -> str | None:
     if info.first_name and info.last_name:
-        return f"{info.first_name} {info.middle_initial} {info.last_name}"
+        name_parts = [info.first_name, info.middle_initial, info.last_name]
+        return " ".join(part for part in name_parts if part)
 
     if info.display_name:
         return info.display_name
@@ -89,6 +78,14 @@ def basic_expert_info_representation(info: BasicExpertInfo) -> str | None:
         return info.first_name
 
     return None
+
+
+def experts_from_stores_representations(
+    names: list[str] | None,
+) -> list[BasicExpertInfo] | None:
+    """Inverse of `get_experts_stores_representations`, which returns
+    `display_name` when it is the only field set."""
+    return [BasicExpertInfo(display_name=name) for name in names] if names else None
 
 
 def get_experts_stores_representations(
@@ -149,19 +146,8 @@ def process_onyx_metadata(
     Users may set Onyx metadata and custom tags in text files. https://docs.onyx.app/admins/connectors/official/file
     Any unrecognized fields are treated as custom tags.
     """
-    p_owner_names = metadata.get("primary_owners")
-    p_owners = (
-        [BasicExpertInfo(display_name=name) for name in p_owner_names]
-        if p_owner_names
-        else None
-    )
-
-    s_owner_names = metadata.get("secondary_owners")
-    s_owners = (
-        [BasicExpertInfo(display_name=name) for name in s_owner_names]
-        if s_owner_names
-        else None
-    )
+    p_owners = experts_from_stores_representations(metadata.get("primary_owners"))
+    s_owners = experts_from_stores_representations(metadata.get("secondary_owners"))
     source_type = _parse_document_source(metadata.get("connector_type"))
 
     dt_str = metadata.get("doc_updated_at")
@@ -211,15 +197,17 @@ def is_atlassian_date_error(e: Exception) -> bool:
     return "field 'updated' is invalid" in str(e)
 
 
-def get_cloudId(base_url: str) -> str:
+def get_cloudId(base_url: str, session: requests.Session) -> str:
     tenant_info_url = urljoin(base_url, "/_edge/tenant_info")
-    response = requests.get(tenant_info_url, timeout=10)
+    response = session.get(tenant_info_url, timeout=10)
     response.raise_for_status()
     return response.json()["cloudId"]
 
 
-def scoped_url(url: str, product: str) -> str:
+def scoped_url(url: str, product: str, session: requests.Session) -> str:
+    """The api.atlassian.com URL of the site at ``url``. ``session`` sends the
+    site's cloud id lookup."""
     parsed = urlparse(url)
     base_url = parsed.scheme + "://" + parsed.netloc
-    cloud_id = get_cloudId(base_url)
+    cloud_id = get_cloudId(base_url, session)
     return f"https://api.atlassian.com/ex/{product}/{cloud_id}{parsed.path}"

@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: read
+  # Reads the previous scheduled run to alert only on state change.
+  actions: read
 
 env:
   # Bedrock
@@ -37,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -49,6 +51,7 @@ jobs:
             backend/requirements/dev.txt
 
       - name: Build model server image
+        id: build
         uses: ./.github/actions/build-model-server-image
         with:
           runs-on-ecr-cache: ${{ env.RUNS_ON_ECR_CACHE }}
@@ -64,7 +67,7 @@ jobs:
       - name: Start Docker containers
         id: start_docker
         env:
-          ONYX_MODEL_SERVER_IMAGE: ${{ env.RUNS_ON_ECR_CACHE }}:model-server-${{ github.run_id }}
+          ONYX_MODEL_SERVER_IMAGE: ${{ env.RUNS_ON_ECR_CACHE }}@${{ steps.build.outputs.digest }}
         run: |
           cd deployment/docker_compose
           docker compose \
@@ -77,13 +80,30 @@ jobs:
         run: |
           py.test -o junit_family=xunit2 -xv --ff backend/tests/daily/embedding
 
+      - name: Get the previous scheduled result
+        if: "!cancelled() && github.event_name == 'schedule'"
+        id: previous
+        uses: ./.github/actions/previous-scheduled-run
+        with:
+          github-token: ${{ github.token }}
+
+      # Alerts only when the result changes: the first failure, and the first
+      # success after a failure.
       - name: Alert on Failure
-        if: failure() && github.event_name == 'schedule'
+        if: failure() && github.event_name == 'schedule' && steps.previous.outputs.conclusion != 'failure'
         uses: ./.github/actions/slack-notify
         with:
           webhook-url: ${{ secrets.SLACK_WEBHOOK }}
           failed-jobs: model-check
           title: "🚨 Scheduled Model Tests failed!"
+          ref-name: ${{ github.ref_name }}
+
+      - name: Alert on Recovery
+        if: success() && github.event_name == 'schedule' && steps.previous.outputs.conclusion == 'failure'
+        uses: ./.github/actions/slack-notify
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+          title: "✅ Scheduled Model Tests recovered"
           ref-name: ${{ github.ref_name }}
 
       - name: Dump all-container logs (optional)

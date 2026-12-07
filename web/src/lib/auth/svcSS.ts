@@ -1,15 +1,15 @@
+import type { ErrorResponseBody } from "@/lib/fetcher";
 import "server-only";
 
 import { buildUrl, UrlBuilder } from "@/lib/utilsSS";
 import { getDomain } from "@/lib/redirectSS";
 import { NEXT_PUBLIC_CLOUD_ENABLED } from "@/lib/constants";
+import { headers } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
-import {
-  AuthType,
-  AuthTypeMetadata,
-  type SSOProviderType,
-} from "@/lib/auth/types";
-import { User, UserRole } from "@/lib/types";
+import { AuthTypeMetadata, type SSOProviderType } from "@/lib/auth/types";
+import { loginPath, ORIGINAL_PATH_HEADER } from "@/lib/auth/paths";
+import { User } from "@/lib/types";
+import { hasAnyAdminPermission } from "@/lib/permissions/utils";
 import { getCurrentUserSS } from "@/lib/users/svcSS";
 
 export async function getAuthTypeMetadataSS(): Promise<AuthTypeMetadata> {
@@ -19,7 +19,7 @@ export async function getAuthTypeMetadataSS(): Promise<AuthTypeMetadata> {
   }
 
   const data: {
-    auth_type: string;
+    multi_tenant: boolean;
     requires_verification: boolean;
     anonymous_user_enabled: boolean | null;
     password_min_length: number;
@@ -30,23 +30,23 @@ export async function getAuthTypeMetadataSS(): Promise<AuthTypeMetadata> {
     password_require_special_char: boolean;
     has_users: boolean;
     oauth_enabled: boolean;
+    password_auth_enabled?: boolean;
+    magic_link_enabled?: boolean;
     sso_providers?: {
       name: string;
       display_name: string;
       provider_type: SSOProviderType;
       authorize_url: string;
     }[];
+    default_language?: string | null;
   } = await res.json();
 
-  const authType: AuthType = NEXT_PUBLIC_CLOUD_ENABLED
-    ? AuthType.CLOUD
-    : (data.auth_type as AuthType);
+  const multiTenant: boolean = NEXT_PUBLIC_CLOUD_ENABLED
+    ? true
+    : data.multi_tenant;
 
   return {
-    authType,
-    // for SAML / OIDC, we auto-redirect the user to the IdP when the user visits
-    // Onyx in an un-authenticated state
-    autoRedirect: authType === AuthType.OIDC || authType === AuthType.SAML,
+    multiTenant,
     requiresVerification: data.requires_verification,
     anonymousUserEnabled: data.anonymous_user_enabled,
     passwordMinLength: data.password_min_length,
@@ -57,75 +57,44 @@ export async function getAuthTypeMetadataSS(): Promise<AuthTypeMetadata> {
     passwordRequireSpecialChar: data.password_require_special_char,
     hasUsers: data.has_users,
     oauthEnabled: data.oauth_enabled,
+    passwordAuthEnabled: data.password_auth_enabled ?? true,
+    magicLinkEnabled: data.magic_link_enabled ?? false,
     ssoProviders: (data.sso_providers ?? []).map((provider) => ({
       name: provider.name,
       displayName: provider.display_name,
       providerType: provider.provider_type,
       authorizeUrl: provider.authorize_url,
     })),
+    defaultLanguage: data.default_language ?? undefined,
   };
 }
 
-async function getOIDCAuthUrlSS(nextUrl: string | null): Promise<string> {
-  const url = UrlBuilder.fromClientUrl("/api/auth/oidc/authorize");
-  if (nextUrl) url.addParam("next", nextUrl);
-  url.addParam("redirect", true);
-  return url.toString();
-}
-
-async function getGoogleOAuthUrlSS(nextUrl: string | null): Promise<string> {
+async function getGoogleOAuthUrlSS(
+  nextUrl: string | null,
+  startNewTeam: boolean
+): Promise<string> {
   const url = UrlBuilder.fromClientUrl("/api/auth/oauth/authorize");
   if (nextUrl) url.addParam("next", nextUrl);
+  // Playground: the person chose "start a new team" on /auth/error.
+  if (startNewTeam) url.addParam("start_new_team", true);
   url.addParam("redirect", true);
   return url.toString();
-}
-
-async function getSAMLAuthUrlSS(nextUrl: string | null): Promise<string> {
-  const url = UrlBuilder.fromInternalUrl("/auth/saml/authorize");
-  if (nextUrl) url.addParam("next", nextUrl);
-
-  const res = await fetch(url.toString());
-  if (!res.ok) throw new Error("Failed to fetch data");
-
-  const data: { authorization_url: string } = await res.json();
-  return data.authorization_url;
 }
 
 export async function getAuthUrlSS(
-  authType: AuthType,
-  nextUrl: string | null
+  multiTenant: boolean,
+  nextUrl: string | null,
+  startNewTeam = false
 ): Promise<string> {
-  switch (authType) {
-    case AuthType.BASIC:
-      return "";
-    case AuthType.GOOGLE_OAUTH:
-    case AuthType.CLOUD:
-      return getGoogleOAuthUrlSS(nextUrl);
-    case AuthType.SAML:
-      return getSAMLAuthUrlSS(nextUrl);
-    case AuthType.OIDC:
-      return getOIDCAuthUrlSS(nextUrl);
-  }
+  return multiTenant ? getGoogleOAuthUrlSS(nextUrl, startNewTeam) : "";
 }
 
 async function logoutStandardSS(headers: Headers): Promise<Response> {
   return fetch(buildUrl("/auth/logout"), { method: "POST", headers });
 }
 
-async function logoutSAMLSS(headers: Headers): Promise<Response> {
-  return fetch(buildUrl("/auth/saml/logout"), { method: "POST", headers });
-}
-
-export async function logoutSS(
-  authType: AuthType,
-  headers: Headers
-): Promise<Response | null> {
-  switch (authType) {
-    case AuthType.SAML:
-      return logoutSAMLSS(headers);
-    default:
-      return logoutStandardSS(headers);
-  }
+export async function logoutSS(headers: Headers): Promise<Response | null> {
+  return logoutStandardSS(headers);
 }
 
 export async function authErrorRedirect(
@@ -135,7 +104,7 @@ export async function authErrorRedirect(
 ): Promise<NextResponse> {
   const errorUrl = new URL("/auth/error", getDomain(request));
   try {
-    const body = await response.json();
+    const body: ErrorResponseBody = await response.json();
     const detail = body?.detail;
     if (typeof detail === "string" && detail) {
       errorUrl.searchParams.set("error", detail);
@@ -156,12 +125,6 @@ interface AuthCheckResult {
   redirect?: string;
 }
 
-const ADMIN_ALLOWED_ROLES = [
-  UserRole.ADMIN,
-  UserRole.CURATOR,
-  UserRole.GLOBAL_CURATOR,
-];
-
 export async function requireAuth(): Promise<AuthCheckResult> {
   let user: User | null = null;
   let authTypeMetadata: AuthTypeMetadata | null = null;
@@ -176,7 +139,12 @@ export async function requireAuth(): Promise<AuthCheckResult> {
   }
 
   if (!user) {
-    return { user, authTypeMetadata, redirect: "/auth/login" };
+    const originalPath = (await headers()).get(ORIGINAL_PATH_HEADER);
+    return {
+      user,
+      authTypeMetadata,
+      redirect: loginPath({ next: originalPath }),
+    };
   }
 
   if (user && !user.is_verified && authTypeMetadata?.requiresVerification) {
@@ -199,7 +167,9 @@ export async function requireAdminAuth(): Promise<AuthCheckResult> {
 
   const { user, authTypeMetadata } = authResult;
 
-  if (user && !ADMIN_ALLOWED_ROLES.includes(user.role)) {
+  // Reaching the admin panel means holding some permission an admin route requires —
+  // a scoped group manager may be a plain BASIC user, so a role check would bounce them.
+  if (user && !hasAnyAdminPermission(user.admin_capabilities ?? [])) {
     return { user, authTypeMetadata, redirect: "/app" };
   }
 

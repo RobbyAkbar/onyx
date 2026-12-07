@@ -1,5 +1,6 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useSWRConfig } from "swr";
 import {
   LLMProviderFormProps,
@@ -20,7 +21,6 @@ import {
 } from "@/sections/modals/languageModels/shared";
 import { InputDivider } from "@opal/layouts";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
-import { toast } from "@/hooks/useToast";
 
 export default function OpenAIModal({
   variant = "llm-configuration",
@@ -30,6 +30,7 @@ export default function OpenAIModal({
   onSuccess,
   analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
 
@@ -41,7 +42,7 @@ export default function OpenAIModal({
     existingLlmProvider
   );
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiKey: true,
   });
 
@@ -54,6 +55,7 @@ export default function OpenAIModal({
       validationSchema={validationSchema}
       onSubmit={async (values, { setSubmitting, setStatus }) => {
         await submitProvider({
+          t,
           analyticsSource:
             analyticsSource ??
             (isOnboarding
@@ -72,11 +74,6 @@ export default function OpenAIModal({
               await onSuccess();
             } else {
               await refreshLlmProviderCaches(mutate);
-              toast.success(
-                existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
-              );
             }
           },
         });
@@ -92,7 +89,7 @@ export default function OpenAIModal({
       )}
 
       <InputDivider />
-      <ModelSelectionField shouldShowAutoUpdateToggle={true} />
+      <ModelSelectionField shouldShowAutoUpdateToggle />
 
       {!isOnboarding && (
         <>

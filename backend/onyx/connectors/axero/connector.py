@@ -1,23 +1,28 @@
 import time
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
 from pydantic import BaseModel
 
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
-from onyx.configs.app_configs import REQUEST_TIMEOUT_SECONDS
+from onyx.configs.app_configs import INDEX_BATCH_SIZE, REQUEST_TIMEOUT_SECONDS
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.cross_connector_utils.miscellaneous_utils import process_in_batches
-from onyx.connectors.cross_connector_utils.miscellaneous_utils import time_str_to_utc
+from onyx.connectors.cross_connector_utils.miscellaneous_utils import (
+    process_in_batches,
+    time_str_to_utc,
+)
 from onyx.connectors.cross_connector_utils.rate_limit_wrapper import rate_limit_builder
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
 from onyx.file_processing.html_utils import parse_html_page_basic
 from onyx.utils.logger import setup_logger
 from onyx.utils.retry_wrapper import retry_builder
@@ -35,16 +40,17 @@ def _get_auth_header(api_key: str) -> dict[str, str]:
 @retry_builder()
 @rate_limit_builder(max_calls=5, period=1)
 def _rate_limited_request(
-    endpoint: str, headers: dict, params: dict | None = None
+    session: requests.Session, endpoint: str, headers: dict, params: dict | None = None
 ) -> Any:
     # https://my.axerosolutions.com/spaces/5/communifire-documentation/wiki/view/370/rest-api
-    return requests.get(
+    return session.get(
         endpoint, headers=headers, params=params, timeout=REQUEST_TIMEOUT_SECONDS
     )
 
 
 # https://my.axerosolutions.com/spaces/5/communifire-documentation/wiki/view/595/rest-api-get-content-list
 def _get_entities(
+    session: requests.Session,
     entity_type: int,
     api_key: str,
     axero_base_url: str,
@@ -69,7 +75,7 @@ def _get_entities(
             params["SpaceID"] = space_id
 
         res = _rate_limited_request(
-            endpoint, headers=_get_auth_header(api_key), params=params
+            session, endpoint, headers=_get_auth_header(api_key), params=params
         )
         res.raise_for_status()
 
@@ -109,9 +115,11 @@ def _get_entities(
     return pages_to_return
 
 
-def _get_obj_by_id(obj_id: int, api_key: str, axero_base_url: str) -> dict:
+def _get_obj_by_id(
+    session: requests.Session, obj_id: int, api_key: str, axero_base_url: str
+) -> dict:
     endpoint = axero_base_url + f"api/content/{obj_id}"
-    res = _rate_limited_request(endpoint, headers=_get_auth_header(api_key))
+    res = _rate_limited_request(session, endpoint, headers=_get_auth_header(api_key))
     res.raise_for_status()
 
     return res.json()
@@ -128,6 +136,7 @@ class AxeroForum(BaseModel):
 
 
 def _map_post_to_parent(
+    session: requests.Session,
     posts: dict,
     api_key: str,
     axero_base_url: str,
@@ -150,7 +159,7 @@ def _map_post_to_parent(
             axero_forum.responses.insert(0, post.get("ContentSummary"))
             axero_forum.last_update = max(axero_forum.last_update, post_time)
         else:
-            initial_post_d = _get_obj_by_id(p_id, api_key, axero_base_url)[
+            initial_post_d = _get_obj_by_id(session, p_id, api_key, axero_base_url)[
                 "ResponseData"
             ]
             initial_post_created = initial_post_d.get("DateCreated")
@@ -176,6 +185,7 @@ def _map_post_to_parent(
 
 
 def _get_forums(
+    session: requests.Session,
     api_key: str,
     axero_base_url: str,
     space_id: str | None = None,
@@ -198,7 +208,7 @@ def _get_forums(
             params["SpaceID"] = space_id
 
         res = _rate_limited_request(
-            endpoint, headers=_get_auth_header(api_key), params=params
+            session, endpoint, headers=_get_auth_header(api_key), params=params
         )
         res.raise_for_status()
 
@@ -208,8 +218,7 @@ def _get_forums(
         pages_fetched += len(contents)
         logger.debug("Fetched %s forums", pages_fetched)
 
-        for page in contents:
-            pages_to_return.append(page)
+        pages_to_return.extend(contents)
 
         if pages_fetched >= total_records:
             break
@@ -282,6 +291,7 @@ class AxeroConnector(PollConnector):
         self.space_ids = spaces
         self.axero_key = None
         self.base_url = None
+        self.session: requests.Session | None = None
 
     def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
         self.axero_key = credentials["axero_api_token"]
@@ -291,12 +301,13 @@ class AxeroConnector(PollConnector):
         if not base_url.endswith("/"):
             base_url += "/"
         self.base_url = base_url
+        self.session = connector_http_session()
         return None
 
     def poll_source(
         self, start: SecondsSinceUnixEpoch, end: SecondsSinceUnixEpoch
     ) -> GenerateDocumentsOutput:
-        if not self.axero_key or not self.base_url:
+        if not self.axero_key or not self.base_url or self.session is None:
             raise ConnectorMissingCredentialError("Axero")
 
         start_datetime = datetime.fromtimestamp(start, tz=timezone.utc)
@@ -310,11 +321,12 @@ class AxeroConnector(PollConnector):
         if self.include_wiki:
             entity_types.append(9)
 
-        iterable_space_ids = self.space_ids if self.space_ids else [None]
+        iterable_space_ids = self.space_ids or [None]
 
         for space_id in iterable_space_ids:
             for entity in entity_types:
                 axero_obj = _get_entities(
+                    session=self.session,
                     entity_type=entity,
                     api_key=self.axero_key,
                     axero_base_url=self.base_url,
@@ -330,12 +342,14 @@ class AxeroConnector(PollConnector):
 
             if self.include_forum:
                 forums_posts = _get_forums(
+                    session=self.session,
                     api_key=self.axero_key,
                     axero_base_url=self.base_url,
                     space_id=space_id,
                 )
 
                 all_axero_forums = _map_post_to_parent(
+                    session=self.session,
                     posts=forums_posts,  # ty: ignore[invalid-argument-type]
                     api_key=self.axero_key,
                     axero_base_url=self.base_url,

@@ -5,17 +5,24 @@ create-only write (after the slow re-embed) so a doc deleted while the batch was
 being read/embedded is not resurrected into the FUTURE index.
 """
 
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from pydantic import BaseModel
+
+from onyx.document_index.interfaces import TenantState
 from onyx.document_index.opensearch.port_copy import copy_present_chunks_to_future
 from onyx.indexing.port_reembed import ReembedStrategy
 
 
-def _chunk(doc_id: str) -> MagicMock:
-    chunk = MagicMock()
-    chunk.document_id = doc_id
-    return chunk
+class _Chunk(BaseModel):
+    # Frozen like the real DocumentChunk, so the copier must mark via model_copy.
+    model_config = {"frozen": True}
+    document_id: str
+    written_by_port: bool | None = None
+
+
+def _chunk(doc_id: str) -> _Chunk:
+    return _Chunk(document_id=doc_id)
 
 
 def _passthrough_reembed(page: list, *_: object, **__: object) -> list:
@@ -39,6 +46,7 @@ def test_copier_drops_docs_deleted_mid_batch(mock_reembed: MagicMock) -> None:
         strategy=ReembedStrategy.MODEL_ONLY,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         surviving_doc_ids=lambda: {"doc_a"},  # doc_b deleted mid-batch
     )
 
@@ -62,6 +70,7 @@ def test_copier_skips_write_when_whole_batch_deleted(mock_reembed: MagicMock) ->
         strategy=ReembedStrategy.MODEL_ONLY,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         surviving_doc_ids=lambda: set(),  # everything deleted
     )
 
@@ -93,6 +102,7 @@ def test_copier_rechecks_survival_before_each_sub_page(mock_reembed: MagicMock) 
         strategy=ReembedStrategy.MODEL_ONLY,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         surviving_doc_ids=surviving,
     )
 
@@ -125,6 +135,7 @@ def test_copier_aborts_write_when_cancelled_mid_batch(mock_reembed: MagicMock) -
         strategy=ReembedStrategy.MODEL_ONLY,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         should_abort=lambda: next(aborts),
     )
 
@@ -174,6 +185,7 @@ def test_rag_on_augmentation_reembeds_one_page_per_document(
         strategy=ReembedStrategy.AUGMENTATION,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         augmentation_ctx=_aug_ctx(rag_on=True),
         should_abort=_should_abort,
     )
@@ -210,6 +222,7 @@ def test_rag_off_augmentation_streams_per_pit_page(mock_reembed: MagicMock) -> N
         strategy=ReembedStrategy.AUGMENTATION,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
         augmentation_ctx=_aug_ctx(rag_on=False),
     )
 
@@ -237,6 +250,7 @@ def test_copier_writes_all_without_filter(mock_reembed: MagicMock) -> None:
         strategy=ReembedStrategy.MODEL_ONLY,
         embedder=MagicMock(),
         present_tokenizer=MagicMock(),
+        tenant_state=TenantState(tenant_id="public", multitenant=False),
     )
 
     assert written == 2

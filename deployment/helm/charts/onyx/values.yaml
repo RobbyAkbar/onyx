@@ -2,33 +2,89 @@
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 #
-# Companion overlays in this directory:
-#   - values-lite.yaml      Minimal deploy (no vector DB / Redis / model servers).
-#   - values-localdev.yaml  Laptop-sized overlay for kind/minikube; see
-#                           /docs/craft/dev/local-kubernetes.md for the full workflow.
+# Overlays:
+#   - values-lite.yaml: minimal deployment without vector DB, Redis, or model servers.
+#   - ../../dev/values-localdev.yaml: local Kubernetes development (source repository only).
+#     See deployment/helm/dev/README.md.
 
 global:
   # Global version for all Onyx components (overrides .Chart.AppVersion)
+  # Every Onyx image publishes a -dev twin for each of its tags (e.g. "latest-dev",
+  # "v1.2.3-dev"), so this single value can select the dev variant of the whole
+  # deployment. Today only the backend image actually differs: its -dev twin adds
+  # debugging tools (vim, nano, curl, ps, psql) that the default image leaves out.
   version: "latest"
   # Global pull policy for all Onyx component images
   pullPolicy: "IfNotPresent"
   # Host for all Onyx components
   host: "0.0.0.0"
+  # DNS domain of the cluster, for the in-cluster service names the chart writes.
+  clusterDomain: "cluster.local"
 
 # -- Custom (private/internal) CA certificates for outbound TLS.
-# When enabled, every pod that makes outbound TLS connections (api server,
-# celery workers, bots, MCP server, model servers) mounts the referenced
-# Secret/ConfigMap at /usr/local/share/ca-certificates, runs
-# `update-ca-certificates` at startup, and sets REQUESTS_CA_BUNDLE /
-# SSL_CERT_FILE so Python HTTP clients trust the updated bundle.
-# Keys must be PEM certs ending in `.crt`.
-# NOTE: requires the containers to run as root (the chart default);
-# incompatible with runAsNonRoot overrides.
+# When enabled, every pod that makes outbound TLS connections mounts the
+# referenced Secret/ConfigMap and trusts its roots. Keys must be PEM certs
+# ending in `.crt` (model servers also accept `.pem`). The handling varies by
+# pod type:
+#   - Shell-based pods (api server, celery workers, bots, MCP server) mount at
+#     /usr/local/share/ca-certificates, run `update-ca-certificates` at startup,
+#     and get REQUESTS_CA_BUNDLE / SSL_CERT_FILE pointed at the merged system
+#     bundle. These require the container to run as root (the chart default);
+#     incompatible with runAsNonRoot overrides.
+#   - Model servers run on a distroless image with no shell, so they mount at
+#     /etc/onyx/certs and merge the mounted roots with certifi's public roots in
+#     Python at startup (additive — public roots stay trusted). No root required.
+#   - The Craft sandbox proxy runs non-root on a read-only root filesystem. An
+#     init container builds an additive bundle in its writable confdir and
+#     configures mitmproxy through SANDBOX_PROXY_SSL_VERIFY_UPSTREAM_TRUSTED_CA
+#     to use that bundle for upstream TLS verification. SSL_CERT_FILE points
+#     HTTPX OAuth requests at the same bundle.
+# Version coupling: chart >= 0.7.0 pairs with the distroless model-server image
+# and can't run older ones — the model servers now run nonroot (1001, see their
+# securityContext below) and read ONYX_CUSTOM_CA_CERTS_DIR. Upgrade the chart and
+# the model-server image together: an old chart on the new image crash-loops (no
+# shell for update-ca-certificates), and this chart on an old, root-built image
+# can't write the image's root-owned dirs as 1001.
 customCACerts:
   enabled: false
   # Exactly one of secretName / configMapName must be set when enabled.
   secretName: ""
   configMapName: ""
+
+# -- TLS verification for PostgreSQL connections.
+# When enabled, the chart mounts one CA certificate into each backend workload
+# that connects to PostgreSQL and configures libpq-compatible POSTGRES_SSL*
+# settings. The certificate source must already exist in the release namespace.
+postgresTls:
+  enabled: false
+  # verify-ca validates the server certificate without requiring POSTGRES_HOST
+  # to be one of the certificate's DNS names. Use verify-full when it is.
+  sslMode: verify-ca
+  # Exactly one of caSecretName / caConfigMapName must be set when enabled.
+  caSecretName: ""
+  caConfigMapName: ""
+  caKey: ca.crt
+  # Full path exposed to POSTGRES_SSLROOTCERT.
+  caMountPath: /etc/postgres-ca/ca.crt
+
+# -- Verified TLS connections to Redis.
+# When enabled, the chart mounts one Redis server CA certificate into each
+# backend workload that uses Redis and configures REDIS_SSL with certificate
+# verification. Use an external Redis service (`redis.enabled: false`), because
+# the bundled Redis does not support TLS. The certificate source must already
+# exist in the release namespace.
+redisTls:
+  enabled: false
+  # Verify that the Redis certificate matches REDIS_HOST. Disable only when
+  # the endpoint cannot present a certificate for its configured host or IP.
+  checkHostname: true
+  # Exactly one of caSecretName / caConfigMapName must be set when enabled.
+  caSecretName: ""
+  caConfigMapName: ""
+  caKey: ca.crt
+  # Full path exposed to REDIS_SSL_CA_CERTS. The parent directory must exist
+  # in every Redis client image because Kubernetes mounts this as one file.
+  caMountPath: /etc/ssl/certs/redis-ca.crt
 
 # Uncomment to skip the bundled CNPG operator and its CRDs, and let an existing
 # cluster-managed CloudNativePG operator reconcile the Cluster CR below (keep
@@ -64,6 +120,11 @@ postgresql:
     enableSuperuserAccess: true
     superuserSecret:
       name: onyx-postgresql  # keep in sync with auth.postgresql
+    # Keep the CNPG Cluster and its PVCs on `helm uninstall`. The bundled operator is still
+    # removed; reinstall with the same release name to adopt the Cluster again. To delete it
+    # without the operator, `kubectl delete` it, then clear its finalizers with
+    # `kubectl patch clusters.postgresql.cnpg.io <release>-pg -n <ns> --type merge -p '{"metadata":{"finalizers":null}}'`.
+    retainOnUninstall: false
 
 # -- Master toggle for vector database support. When false:
 #   - Sets DISABLE_VECTOR_DB=true on all backend pods
@@ -95,7 +156,7 @@ opensearch:
 
   image:
     repository: "opensearchproject/opensearch"
-    tag: ""  # Empty uses chart's appVersion (3.4.0).
+    tag: ""  # Empty uses the opensearch subchart's appVersion.
 
   # The security plugin requires OPENSEARCH_INITIAL_ADMIN_PASSWORD for
   # OpenSearch 2.12+.
@@ -117,7 +178,10 @@ opensearch:
 
   persistence:
     enabled: true
-    size: 30Gi
+    # A moderately sized index fills 30Gi; hitting the disk flood-stage
+    # watermark write-blocks the whole index. Existing PVCs are not resized by
+    # upgrades — expand them online instead.
+    size: 64Gi
     storageClass: ""
 
   # Java heap should be ~50% of memory limit.
@@ -140,6 +204,19 @@ autoscaling:
 
 inferenceCapability:
   extraEnv: []
+  # Optional Hugging Face cache volume. Without one, a model that the image
+  # does not bundle (only the default model is bundled; nomic is not) downloads
+  # again on every pod start. At startup, the model server copies the bundled
+  # model into the volume. The chart does not create the claim. With a
+  # ReadWriteOnce claim, keep replicaCount at 1 and set strategy.type: Recreate.
+  # Give indexCapability its own claim.
+  # volumes:
+  #   - name: hf-cache
+  #     persistentVolumeClaim:
+  #       claimName: onyx-inference-model-hf-cache
+  # volumeMounts:
+  #   - name: hf-cache
+  #     mountPath: /app/.cache/huggingface
   volumes: []
   volumeMounts: []
   service:
@@ -161,32 +238,49 @@ inferenceCapability:
   podLabels:
     - key: app
       value: inference-model-server
+  # Embedding work is bursty: a modest CPU request keeps the pod schedulable
+  # on smaller nodes while the limit provides burst headroom for query-time
+  # embedding.
   resources:
     requests:
-      cpu: 2000m
+      cpu: 1000m
       memory: 3Gi
     limits:
       cpu: 4000m
       memory: 10Gi
-  # Optional health probes
-  # Example:
-  # readinessProbe:
-  #   httpGet:
-  #     path: /health
-  #     port: model-server
+  # readinessProbe: {} uses the chart default, set null to drop it.
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
-  podSecurityContext: {}
+  # Runs as the image's onyx user (UID 1001), which owns the venv, HF cache, and
+  # /var/log/onyx. customCACerts no longer needs root — the distroless server
+  # merges custom roots in Python, not via update-ca-certificates. NOTE: requires
+  # the distroless model-server image; an older, root-built image can't write its
+  # root-owned dirs as 1001. To run as root, set runAsNonRoot: false and
+  # runAsUser: 0 in both this block and podSecurityContext (setting only
+  # runAsUser: 0 while runAsNonRoot stays true is rejected at admission).
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
-    # `privileged` is not needed by this workload and is intentionally omitted.
-    # root is kept only so the optional customCACerts feature can run
-    # update-ca-certificates; to run non-root, override this and
-    # podSecurityContext (see codeInterpreter below for the pattern).
-    runAsUser: 0
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: false
+    runAsNonRoot: true
+    runAsUser: 1001
+    allowPrivilegeEscalation: false
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
+  # Rendered only when the replica count (or autoscaling.minReplicas) is above 1.
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
   # Deployment strategy - use Recreate or RollingUpdate with maxSurge: 0 to terminate old pod first
   # This prevents pending pods when cluster resources are constrained
   strategy: {}
@@ -200,6 +294,7 @@ inferenceCapability:
 
 indexCapability:
   extraEnv: []
+  # Optional Hugging Face cache volume: see inferenceCapability.volumes.
   volumes: []
   volumeMounts: []
   service:
@@ -222,32 +317,52 @@ indexCapability:
     # Overrides the image tag whose default is the chart appVersion.
     tag: ""
   limitConcurrency: 10
+  # Indexing embeds in batches and tolerates throttling at low ingest volume;
+  # the limit, not the request, governs re-index throughput. Deployments doing
+  # sustained large re-indexes should raise the CPU limit (and consider a
+  # second replica) — an embedder pegged at its limit for hours can starve
+  # docprocessing heartbeats and trip the indexing watchdog.
   resources:
     requests:
-      cpu: 4000m
+      cpu: 1000m
       memory: 3Gi
     limits:
       cpu: 6000m
       memory: 6Gi
-  # Optional health probes
-  # Example:
-  # readinessProbe:
-  #   httpGet:
-  #     path: /health
-  #     port: model-server
+  # readinessProbe: {} uses the chart default, set null to drop it. The default is a
+  # TCP check: --limit-concurrency answers HTTP probes with 503 under load.
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
-  podSecurityContext: {}
+  # Runs as the image's onyx user (UID 1001), which owns the venv, HF cache, and
+  # /var/log/onyx. customCACerts no longer needs root — the distroless server
+  # merges custom roots in Python, not via update-ca-certificates. NOTE: requires
+  # the distroless model-server image; an older, root-built image can't write its
+  # root-owned dirs as 1001. To run as root, set runAsNonRoot: false and
+  # runAsUser: 0 in both this block and podSecurityContext (setting only
+  # runAsUser: 0 while runAsNonRoot stays true is rejected at admission).
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    fsGroup: 1001
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
-    # `privileged` is not needed by this workload and is intentionally omitted.
-    # root is kept only so the optional customCACerts feature can run
-    # update-ca-certificates; to run non-root, override this and
-    # podSecurityContext (see codeInterpreter below for the pattern).
-    runAsUser: 0
+    capabilities:
+      drop:
+        - ALL
+    readOnlyRootFilesystem: false
+    runAsNonRoot: true
+    runAsUser: 1001
+    allowPrivilegeEscalation: false
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
+  # Rendered only when the replica count (or autoscaling.minReplicas) is above 1.
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
   # Deployment strategy - use Recreate or RollingUpdate with maxSurge: 0 to terminate old pod first
   # This prevents pending pods when cluster resources are constrained
   strategy: {}
@@ -263,6 +378,8 @@ config:
 tooling:
   pgInto:
     # -- Mounts a small helper script into app pods that opens psql using the pod's POSTGRES_* env vars.
+    # NOTE: the default backend images do not ship psql; set a -dev suffixed global.version
+    # (e.g. v1.2.3-dev) or use an image that provides the client binary.
     enabled: false
     # -- Where to place the helper inside the container.
     mountPath: /usr/local/bin/pginto
@@ -275,11 +392,23 @@ monitoring:
       # -- Set to true to deploy Grafana dashboard ConfigMaps for the Onyx indexing pipeline.
       # Requires kube-prometheus-stack (or equivalent) with the Grafana sidecar enabled and watching this namespace.
       # The sidecar must be configured with label selector: grafana_dashboard=1
+      # With craft.sandboxRuntime=firecracker and craft.hostAgent.metrics.enabled,
+      # it also deploys the Craft Firecracker host agent dashboard.
       enabled: false
   serviceMonitors:
     # -- Set to true to deploy ServiceMonitor resources for API server and Celery worker metrics endpoints.
     # Requires the Prometheus Operator CRDs (included in kube-prometheus-stack).
     # Use `labels` to match your Prometheus CR's serviceMonitorSelector (e.g. release: onyx-monitoring).
+    enabled: false
+    labels: {}
+  prometheusRules:
+    # -- Set to true to deploy PrometheusRule resources (alert rules).
+    # Requires the Prometheus Operator CRDs (included in kube-prometheus-stack).
+    # Today this has only the Craft Firecracker host agent rules, which also need
+    # craft.sandboxRuntime=firecracker and craft.hostAgent.metrics.enabled.
+    # The rules need the agent series: set serviceMonitors.enabled too, unless
+    # another scrape configuration collects the agent metrics.
+    # Use `labels` to match your Prometheus CR's ruleSelector (e.g. release: onyx-monitoring).
     enabled: false
     labels: {}
 
@@ -293,6 +422,23 @@ serviceAccount:
   # The name of the service account to use.
   # If not set and create is true, a name is generated using the fullname template
   name: ""
+
+logExport:
+  kubernetes:
+    # Off by default. When on, the api-server runs as its own service account
+    # (<release>-api-server) with get/list on pods, pods/log, and events in the
+    # release namespace. The admin log export then collects stdout from every
+    # Onyx pod, the logs of crashed containers, pod status, and events. The
+    # other Onyx pods keep the service account above and get no such access.
+    # When off, the export collects log files from one replica per worker type.
+    #
+    # The new service account gets serviceAccount.annotations plus the
+    # annotations below. If the api-server uses IRSA or Workload Identity, add
+    # the role annotation here when it is not in serviceAccount.annotations,
+    # and allow the new service account name in the IAM trust policy.
+    enabled: false
+    serviceAccount:
+      annotations: {}
 
 nginx:
   enabled: true
@@ -312,7 +458,7 @@ nginx:
     # The ingress-nginx subchart doesn't auto-detect our custom ConfigMap changes.
     # Workaround: Helm upgrade will restart if the following annotation value changes.
     podAnnotations:
-      onyx.app/nginx-config-version: "7"
+      onyx.app/nginx-config-version: "12"
 
     # Propagate DOMAIN into nginx so server_name continues to use the same env var
     extraEnvs:
@@ -320,6 +466,8 @@ nginx:
         value: localhost
 
     config:
+      # Mitigate CVE-2026-123007 and CVE-2026-123633 in the retired controller.
+      use-http2: "false"
       # Hide the nginx version in Server headers/error pages. Set via the
       # controller's supported knob — do NOT put `server_tokens` in the
       # http-snippet files: ingress-nginx already emits the directive in the
@@ -361,12 +509,14 @@ webserver:
   podAnnotations: {}
   podLabels:
     scope: onyx-frontend
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
   podSecurityContext:
-    {}
+    seccompProfile:
+      type: RuntimeDefault
     # fsGroup: 2000
 
   securityContext:
-    {}
+    allowPrivilegeEscalation: false
     # capabilities:
     #   drop:
     #   - ALL
@@ -390,15 +540,16 @@ webserver:
       cpu: 1000m
       memory: 1Gi
 
-  # Optional health probes
-  # Example:
-  # readinessProbe:
-  #   httpGet:
-  #     path: /api/health
-  #     port: http
+  # readinessProbe: {} uses the chart default (TCP check on the http port), set
+  # null to drop it. The web server has no health route: /api/* returns 404 here.
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
+
+  # preStop sleep lets endpoint removal reach the ingress before SIGTERM. It
+  # counts against the grace period and needs Kubernetes >= 1.30.
+  preStopSleepSeconds: 15
+  terminationGracePeriodSeconds: 30
 
   autoscaling:
     enabled: false
@@ -436,6 +587,11 @@ webserver:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
+  # Rendered only when the replica count (or autoscaling.minReplicas) is above 1.
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 api:
   extraEnv: []
@@ -466,18 +622,20 @@ api:
   limitConcurrency: ""
 
   # Size of the anyio threadpool serving sync endpoints, including the streaming
-  # chat generator (each long-running request — deep research, code interpreter —
+  # chat generator (each long-running request — deep research, sandbox commands —
   # holds one thread for its whole duration). 0 keeps the anyio default (40).
   # Raise for workloads with many concurrent long agent requests; each thread is
   # real, so size against CPU/memory.
   threadpoolSize: 0
 
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
   podSecurityContext:
-    {}
+    seccompProfile:
+      type: RuntimeDefault
     # fsGroup: 2000
 
   securityContext:
-    {}
+    allowPrivilegeEscalation: false
     # capabilities:
     #   drop:
     #   - ALL
@@ -491,23 +649,61 @@ api:
     targetPort: api-server-port
     portName: api-server-port
 
+  # CPU limit must stay well above the request: under concurrent slow-stream
+  # load a 1-core limit exhausts the CFS quota and stalls the async /health
+  # endpoint, causing liveness kills. Idle RSS is ~1.1Gi, so keep the memory
+  # request at or above 1Gi.
   resources:
     requests:
-      cpu: 500m
+      cpu: 1000m
       memory: 1Gi
     limits:
-      cpu: 1000m
+      cpu: 3000m
       memory: 3Gi
 
-  # Optional health probes
+  # Health probes.
+  #
+  # readinessProbe: {} uses the chart default, an httpGet on /health (process up
+  # and event loop answering). Set it to null to drop it. Readiness never
+  # restarts a pod, so it is safe while `alembic upgrade head` runs at startup.
+  #
+  # /health/ready also reports not-ready once the request threadpool is
+  # saturated. Use it for readiness only with several replicas: saturation hits
+  # every replica at once, and a lone not-ready pod leaves the Service empty.
+  # Do NOT put /health/ready on the liveness probe.
+  #
+  # Liveness and startup probes stay opt-in. /health answers only after startup:
+  # the migrations, then the wait for the model server to load a self-hosted
+  # embedding model, with a download if it is not cached (up to
+  # LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT, 1800 s by default). A livenessProbe
+  # with no startupProbe therefore restarts the pod during a download. Size the
+  # startupProbe (periodSeconds x failureThreshold) for the longest migration
+  # you expect plus that timeout.
+  #
   # Example:
+  # startupProbe:
+  #   httpGet:
+  #     path: /health
+  #     port: api-server-port
+  #   periodSeconds: 10
+  #   failureThreshold: 200  # 2000 s
   # readinessProbe:
+  #   httpGet:
+  #     path: /health/ready
+  #     port: api-server-port
+  # livenessProbe:
   #   httpGet:
   #     path: /health
   #     port: api-server-port
   startupProbe: {}
   readinessProbe: {}
   livenessProbe: {}
+
+  # preStop sleep lets endpoint removal reach the ingress before SIGTERM, then
+  # uvicorn waits for in-flight chat streams until the grace period ends. The
+  # sleep counts against the grace period and needs Kubernetes >= 1.30.
+  preStopSleepSeconds: 15
+  terminationGracePeriodSeconds: 120
 
   autoscaling:
     enabled: false
@@ -545,6 +741,11 @@ api:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
+  # Rendered only when the replica count (or autoscaling.minReplicas) is above 1.
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
   # Disable only when a separate deployment step runs migrations.
   runStartupMigrations: true
@@ -593,13 +794,18 @@ celery_shared:
     periodSeconds: 60
     failureThreshold: 5
     timeoutSeconds: 3
-  podSecurityContext: {}
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
+  # allowPrivilegeEscalation is dropped automatically if you set privileged.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
     # `privileged` is not needed by this workload and is intentionally omitted.
     # root is kept only so the optional customCACerts feature can run
     # update-ca-certificates; to run non-root, override this and
-    # podSecurityContext (see codeInterpreter below for the pattern).
+    # podSecurityContext.
     runAsUser: 0
+    allowPrivilegeEscalation: false
 
 celery_beat:
   extraEnv: []
@@ -609,6 +815,14 @@ celery_beat:
   # this worker only — this becomes `--loglevel=<value>` on the celery worker
   # command and takes precedence over LOG_LEVEL inside the worker process.
   logLevel: ""
+  # Path of beat's schedule file. Kept under /tmp — where the chart mounts an
+  # emptyDir (unless volumeMounts below already provide /tmp) — so beat runs
+  # under hardened securityContexts (non-root or readOnlyRootFilesystem),
+  # which can't write celery's default location, the working directory /app.
+  # Set to "" to restore celery's default.
+  schedulePath: "/tmp/celerybeat-schedule"
+  # Extra CLI args appended to the celery beat command, after the flags above.
+  extraArgs: []
   podAnnotations: {}
   podLabels:
     scope: onyx-backend-celery
@@ -653,18 +867,23 @@ celery_worker_heavy:
     scope: onyx-backend-celery
   deploymentLabels:
     app: celery-worker-heavy
+  # Pruning and permission-sync walk large connector corpora; 2Gi limits have
+  # OOMed in production on big syncs.
   resources:
     requests:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
     limits:
       cpu: 1000m
-      memory: 2Gi
+      memory: 4Gi
   volumes: []  # Additional volumes on the output Deployment definition.
   volumeMounts: []  # Additional volumeMounts on the output Deployment definition.
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 celery_worker_docprocessing:
   extraEnv: []
@@ -704,6 +923,65 @@ celery_worker_docprocessing:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
+
+# The conversion stage of indexing. For a source that supports it (Google
+# Drive, SharePoint), docfetching only lists the documents, and this worker
+# fetches and parses them. Indexing of those sources needs this worker. Scale
+# it with replicas: a conversion parses on one core.
+celery_worker_docconversion:
+  # Threads for each pod (the worker's --concurrency).
+  concurrency: 2
+  extraEnv: []
+  replicaCount: 1
+  # Per-worker log level override. Empty (default) means use the global
+  # LOG_LEVEL env var. Set to INFO/DEBUG/WARNING/etc. to override LOG_LEVEL for
+  # this worker only — this becomes `--loglevel=<value>` on the celery worker
+  # command and takes precedence over LOG_LEVEL inside the worker process.
+  logLevel: ""
+  autoscaling:
+    enabled: false
+    # Keep 1 or more. The queue depth counts only the batches that wait, so a
+    # scale down can stop a batch that converts. Example trigger:
+    #   customTriggers:
+    #     - type: prometheus
+    #       metadata:
+    #         serverAddress: http://prometheus-operated.monitoring.svc:9090
+    #         query: max(onyx_queue_depth{queue="docconversion"})
+    #         threshold: "8"
+    minReplicas: 1
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 80
+    targetMemoryUtilizationPercentage: 80
+    # KEDA specific configurations (only used when autoscaling.engine is set to 'keda')
+    pollingInterval: 30  # seconds
+    cooldownPeriod: 300  # seconds
+    failureThreshold: 3  # number of failures before fallback
+    fallbackReplicas: 1  # replicas to maintain on failure
+    # Custom triggers for advanced KEDA configurations
+    customTriggers: []
+  podAnnotations: {}
+  podLabels:
+    scope: onyx-backend-celery
+  deploymentLabels:
+    app: celery-worker-docconversion
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 1000m
+      memory: 4Gi
+  volumes: []  # Additional volumes on the output Deployment definition.
+  volumeMounts: []  # Additional volumeMounts on the output Deployment definition.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 celery_worker_light:
   extraEnv: []
@@ -743,6 +1021,9 @@ celery_worker_light:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 celery_worker_monitoring:
   extraEnv: []
@@ -782,6 +1063,9 @@ celery_worker_monitoring:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 celery_worker_primary:
   extraEnv: []
@@ -821,6 +1105,9 @@ celery_worker_primary:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 celery_worker_user_file_processing:
   extraEnv: []
@@ -860,13 +1147,21 @@ celery_worker_user_file_processing:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
-# Dedicated worker for Craft scheduled-task headless executor fires.
+# Dedicated worker for scheduled-task runs.
 # Isolated from `heavy` because each fire is long-running (LLM + tool calls
 # in a sandbox) and would otherwise starve pruning / perms-sync / csv-export
 # of worker slots. The dispatcher and stuck-run sweeper are lightweight
 # DB-only coordination tasks and run on the primary queue instead.
 celery_worker_scheduled_tasks:
+  # Threads for each pod (the worker's --concurrency): the scheduled runs that
+  # one pod runs at the same time. A run mostly waits on LLM and tool I/O.
+  # CELERY_WORKER_SCHEDULED_TASKS_CONCURRENCY in configMap or in this worker's
+  # extraEnv takes precedence over this value.
+  concurrency: 32
   extraEnv: []
   replicaCount: 1
   # Per-worker log level override. Empty (default) means use the global
@@ -904,6 +1199,9 @@ celery_worker_scheduled_tasks:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 # Discord bot for Onyx
 # The bot offloads message processing to scalable API pods via HTTP requests.
@@ -926,10 +1224,12 @@ discordbot:
     scope: onyx-backend
   deploymentLabels:
     app: discord-bot
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
   podSecurityContext:
-    {}
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
-    {}
+    allowPrivilegeEscalation: false
   resources:
     requests:
       cpu: "500m"
@@ -955,10 +1255,12 @@ slackbot:
     scope: onyx-backend
   deploymentLabels:
     app: slack-bot
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
   podSecurityContext:
-    {}
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
-    {}
+    allowPrivilegeEscalation: false
   resources:
     requests:
       cpu: "500m"
@@ -974,7 +1276,7 @@ slackbot:
 # Allows LLMs to use Onyx like invoking tools or accessing resources
 mcpServer:
   extraEnv: []
-  enabled: false  # Disabled by default
+  enabled: true  # Set to false to disable the MCP server and its routes
   replicaCount: 1
   image:
     repository: onyxdotapp/onyx-backend
@@ -994,11 +1296,68 @@ mcpServer:
     servicePort: 8090
     targetPort: mcp-server-port
     portName: mcp-server-port
-  podSecurityContext: {}
-  securityContext: {}
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
   resources:
     requests:
       cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  volumes: []
+  volumeMounts: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+webhookServer:
+  extraEnv: []
+  # Runs the webhook server. It serves health and metrics only; the route that
+  # receives connector events comes later. Creates the deployment; the service
+  # always exists so nginx can name it. The ingress and servicemonitor also
+  # need `ingress.enabled` and `monitoring.serviceMonitors.enabled`. With
+  # ingress.enabled=false the bundled nginx routes /webhook instead.
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: onyxdotapp/onyx-backend
+    tag: ""  # Overrides the image tag whose default is the chart appVersion.
+  # Prefix the ingress routes here, stripped before the app sees it.
+  ingressPath: /webhook
+  podAnnotations: {}
+  podLabels:
+    scope: onyx-backend
+  deploymentLabels:
+    app: webhook-server
+  service:
+    type: ClusterIP
+    servicePort: 8091
+    targetPort: webhook-port
+    portName: webhook-port
+  # Hardening defaults merge with your overrides; set a key to null to drop it.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+  resources:
+    requests:
+      cpu: "100m"
       memory: "256Mi"
     limits:
       cpu: "500m"
@@ -1060,12 +1419,23 @@ celery_worker_docfetching:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  podDisruptionBudget:
+    enabled: false
+    maxUnavailable: 1
 
 ######################################################################
 #
 # End background workers section
 #
 ######################################################################
+
+# Pre-delete hook that deletes this release's CNPG Cluster and Redis CRs while
+# their operators still run.
+preDeleteCleanup:
+  image:
+    repository: registry.k8s.io/kubectl
+    tag: v1.34.12
+    pullPolicy: IfNotPresent
 
 # Uncomment to skip the bundled redis-operator and let an existing cluster-wide
 # operator reconcile the Redis CR below (keep redis.enabled: true). Your operator
@@ -1109,11 +1479,65 @@ redis:
           requests:
             storage: 1Gi
 
+# In-cluster S3 object store (SeaweedFS), which replaces the bundled MinIO. While
+# minio.enabled is also true, writes reach both stores, reads fall back to MinIO,
+# and a Job copies MinIO's files. See MIGRATION.md.
+objectStore:
+  # Unset follows minio.enabled, so installs on external storage stay as they are.
+  enabled: null
+  # The defaults live in the chart templates, since `helm upgrade --reuse-values`
+  # keeps an older release's values, which have no objectStore. Unset, these
+  # take chrislusf/seaweedfs 4.47 by digest, S3 on port 8333, 100m CPU and 256Mi
+  # requested, a 2Gi limit, UID 1000, a read-only root file system and no
+  # capabilities. A value set here replaces the default whole. On OpenShift, set
+  # podSecurityContext: {} so the cluster assigns the UID.
+  # image: {}
+  # service: {}
+  # resources: {}
+  # podSecurityContext: {}
+  # securityContext: {}
+  # The PVC survives upgrade, rollback and uninstall, and must hold MinIO's data.
+  # Size and storage class follow minio.persistence unless set here.
+  persistence:
+    # size: 30Gi
+    # storageClass: ""
+    annotations: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  # Copies the bundled MinIO's files into the object store while the app serves.
+  # Scheduling defaults to api's. The Job reruns when its spec changes. Unset, it
+  # is enabled, finishes only after a pass copies nothing and 600 seconds have
+  # passed (so writes from pods still on the old release are included), runs 16
+  # workers, retries 20 times, and takes 100m CPU and 256Mi with a 1Gi limit.
+  legacyCopy:
+    # enabled: true
+    # settleSeconds: 600
+    # workers: 16
+    # backoffLimit: 20
+    # resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+# Bundled MinIO, the legacy store the copy reads from. Keep it enabled until the
+# copy completes. New installs set enabled: false and objectStore.enabled: true.
 minio:
   enabled: true
   mode: standalone
   replicas: 1
   drivesPerNode: 1
+  # Docker Hub and quay.io no longer serve minio/minio or minio/mc, so both come
+  # from our mirror of the newest multi-arch build we kept, which ships mc too.
+  image:
+    repository: onyxdotapp/minio
+    tag: RELEASE.2025-07-23T15-54-02Z-cpuv1@sha256:7330be2e7320a7a699b36f72bd06a94d8a21ec9f6f397345d9c38fc6751141f5
+  mcImage:
+    repository: onyxdotapp/minio
+    tag: RELEASE.2025-07-23T15-54-02Z-cpuv1@sha256:7330be2e7320a7a699b36f72bd06a94d8a21ec9f6f397345d9c38fc6751141f5
   existingSecret: onyx-objectstorage
   buckets:
     - name: onyx-file-store-bucket
@@ -1121,6 +1545,10 @@ minio:
     enabled: true
     size: 30Gi
     storageClass: ""
+    # Retiring MinIO disables this subchart, which must not delete its data.
+    annotations:
+      helm.sh/resource-policy: keep
+      argocd.argoproj.io/sync-options: Prune=false
   service:
     type: ClusterIP
     port: 9000
@@ -1130,101 +1558,6 @@ minio:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-
-# Code Interpreter - Python code execution service (beta feature)
-codeInterpreter:
-  enabled: true
-
-  replicaCount: 1
-
-  image:
-    repository: onyxdotapp/code-interpreter
-    pullPolicy: Always
-    tag: ""  # Empty uses chart appVersion
-
-  # Service configuration
-  service:
-    type: ClusterIP
-    port: 8000
-    targetPort: 8000
-
-  # Execution limits
-  codeInterpreter:
-    maxExecTimeoutMs: 60000
-    maxOutputBytes: "1000000"
-    cpuTimeLimitSec: 5
-    memoryLimitMb: 256
-    host: "0.0.0.0"
-    port: 8000
-
-    # Kubernetes executor configuration (creates pods for code execution)
-    kubernetesExecutor:
-      namespace: ""  # Empty = same namespace as release
-      image: ""  # Empty = default sandbox image
-      serviceAccount: ""
-      podResources:
-        limits:
-          cpu: "1"
-          memory: "256Mi"
-        requests:
-          cpu: "100m"
-          memory: "64Mi"
-
-  # API container resources
-  resources:
-    requests:
-      cpu: 100m
-      memory: 128Mi
-    limits:
-      cpu: 1000m
-      memory: 512Mi
-
-  # RBAC for pod management (required for kubernetes executor)
-  rbac:
-    create: true
-
-  # Security context
-  podSecurityContext:
-    runAsNonRoot: true
-    runAsUser: 1000
-    fsGroup: 1000
-
-  securityContext:
-    capabilities:
-      drop:
-        - ALL
-    readOnlyRootFilesystem: false
-    runAsNonRoot: true
-    runAsUser: 1000
-    allowPrivilegeEscalation: false
-
-  # Health probes
-  livenessProbe:
-    httpGet:
-      path: /health
-      port: http
-    initialDelaySeconds: 10
-    periodSeconds: 10
-
-  readinessProbe:
-    httpGet:
-      path: /health
-      port: http
-    initialDelaySeconds: 5
-    periodSeconds: 5
-
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-
-  # Optional features
-  ingress:
-    enabled: false
-  networkPolicy:
-    enabled: false
-  serviceAccount:
-    create: true
-    automount: true
 
 ingress:
   enabled: false
@@ -1265,20 +1598,10 @@ externalSecret:
 # -- If set, adds `envFrom: - secretRef: name: <value>` to every backend
 # deployment so all keys in the named Secret are injected as env vars. Intended
 # for secrets that today live in plaintext under the `configMap:` block and
-# should move into a Secret (e.g. LINEAR_CLIENT_SECRET, BRAINTRUST_API_KEY).
+# should move into a Secret (e.g. LINEAR_CLIENT_SECRET,
+# SALESFORCE_CLIENT_ID, SALESFORCE_CLIENT_SECRET, BRAINTRUST_API_KEY).
 # Typically set to the same value as externalSecret.secretName.
 extraEnvFromSecret: ""
-
-# -- Safeguards against destructive upgrades from chart 0.4.x. Chart 0.5.0
-# removed the bundled Vespa subchart; the check below fails `helm upgrade`
-# if the legacy `da-vespa` StatefulSet is still in the namespace, so
-# the StatefulSet and its Vespa data volume are not silently deleted.
-# Set `acknowledged: true` once you've migrated to external Vespa, or
-# `enabled: false` to disable the check entirely.
-# See deployment/helm/MIGRATION.md.
-legacyVespaCheck:
-  enabled: true
-  acknowledged: false
 
 # -- Governs all Secrets created or used by this chart. Values set by this chart will be base64 encoded in the k8s cluster.
 auth:
@@ -1332,6 +1655,8 @@ auth:
       rootUser: ""
       rootPassword: ""
   oauth:
+    # Legacy pre-v4.4 SSO credentials. Imported into an SSO provider entry on
+    # upgrade. Planned for removal in v4.5.
     # -- Enable or disable this secret entirely. Will remove from env var configurations and remove any created secrets.
     enabled: false
     # -- Overwrite the default secret name, ignored if existingSecret is defined
@@ -1420,15 +1745,14 @@ auth:
     values:
       user_auth_secret: ""
   metricsAuth:
-    # -- Bearer token guarding the API server's /metrics endpoint. /metrics
+    # -- Bearer token guarding the API and MCP servers' /metrics endpoints. /metrics
     # returns 401 by default until you either enable this (provide a token) or
     # explicitly opt out via configMap.DISABLE_METRICS_AUTH="true". When enabled,
     # scrapers must send the token as `Authorization: Bearer <token>` (Prometheus
-    # scrape config: `authorization`), and the api ServiceMonitor below is wired
+    # scrape config: `authorization`), and the ServiceMonitors are wired
     # to send it automatically.
     enabled: false
-    # -- Only inject the token into pods that serve the protected /metrics (the
-    # API server), not every backend pod. Routes through onyx.envSecretsRestricted.
+    # -- Only inject the token into pods that serve protected /metrics.
     allPods: false
     # -- Overwrite the default secret name, ignored if existingSecret is defined
     secretName: 'onyx-metrics-auth'
@@ -1441,25 +1765,23 @@ auth:
     # If not set, helm install/upgrade will fail when auth.metricsAuth.enabled=true.
     values:
       metrics_auth_token: ""
-  # Ed25519 private key for sandbox push auth (only the public key reaches sandbox pods).
-  # Generate with: python3 -c "import base64; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K; from cryptography.hazmat.primitives.serialization import *; print(base64.b64encode(K.generate().private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption())).decode())"
-  sandboxPushSecret:
-    enabled: false
-    allPods: false  # Restricted: only injected into pods that provision sandboxes (API server + scheduled-tasks worker)
-    secretName: 'onyx-sandbox-push-secret'
+  # Shared credential that Firecracker host agents send to register
+  # their node signing key (craft.sandboxRuntime auto or firecracker). With
+  # no value and no existingSecret, the chart makes a random value on install
+  # and keeps it on upgrade. An inline value must be at least 32 characters
+  # (the chart fails otherwise). Renders without cluster access (helm
+  # template, Argo CD) cannot read the earlier value and make a new one each
+  # time, which breaks node registration: there, set existingSecret (plus
+  # craft.hostAgent.registrationExistingSecret) or a value.
+  sandboxNodeRegistration:
+    enabled: true
+    allPods: false  # Restricted: only the API server checks it (plus the other restricted pods)
+    secretName: 'onyx-sandbox-node-registration'
     existingSecret: ""
     secretKeys:
-      ONYX_SANDBOX_PUSH_PRIVATE_KEY: private_key
+      SANDBOX_NODE_REGISTRATION_SECRET: sandbox_node_registration_secret
     values:
-      private_key: ""
-
-# NetworkPolicy for the per-sandbox push daemon (port 8731).
-# In prod the strict default is correct: only api_server pods can push.
-# Local-dev enables `allowTelepresenceAmbassador` via values-localdev.yaml so
-# that traffic intercepted from a developer's laptop (which enters the cluster
-# as the telepresence traffic-manager pod) is also permitted.
-sandboxPushPolicy:
-  allowTelepresenceAmbassador: false
+      sandbox_node_registration_secret: ""
 
 configMap:
   # WARNING: do NOT copy hostname keys from a docker-compose .env into this
@@ -1472,18 +1794,32 @@ configMap:
   # Leave SANDBOX_PROXY_PORT unset; the chart owns the internal proxy port.
   # SANDBOX_PROXY_HOST defaults to the chart-managed Service DNS name and may be
   # overridden only if sandboxes must reach a different proxy host.
+  # MODEL_SERVER_HOST / INDEXING_MODEL_SERVER_HOST default to the chart-managed
+  # model Services; set them here to point at external model servers instead
+  # (the chart defaults are then not rendered).
   # See deployment/helm/README.md for the external-Redis / ElastiCache path.
+  # Air-gapped deployments: set to "true" to disable outbound calls to
+  # onyx-controlled endpoints (recommended-models sync, remote model catalog
+  # lookup, release notes). Inbound traffic and user-configured integrations
+  # are unaffected.
+  ONYX_AIRGAPPED: ""
+  # Redis socket deadlines in seconds for the app client (not Celery), default
+  # 30 and 10. A peer that stops replying but keeps the TCP session open raises
+  # after this instead of holding a thread until the pod restarts.
+  REDIS_SOCKET_TIMEOUT: ""
+  REDIS_SOCKET_CONNECT_TIMEOUT: ""
 
-  # Auth type: "basic" (default), "google_oauth", "oidc", or "saml"
-  # UPGRADE NOTE: Default changed from "disabled" to "basic" in 0.4.34.
+  # Authentication is always enabled (email/password). SSO (Google/OIDC/SAML)
+  # and its per-provider options are configured in the admin panel (Admin
+  # Panel > Organization > SSO Providers), not through environment variables.
+  # AUTH_TYPE stays as an inert default for the pre-v4.4 SSO import on
+  # upgrade. Planned for removal in v4.5.
   # Set auth.userauth.enabled=true and provide auth.userauth.values.user_auth_secret
-  # before enabling flows that require it.
+  # (signs password reset and email verification tokens and OAuth login state).
   AUTH_TYPE: "basic"
-  # Enable PKCE for OIDC login flow. Leave empty/false for backward compatibility.
-  OIDC_PKCE_ENABLED: ""
   # Opt-in: capture IdP directory claims at OAuth/OIDC login and use them to
   # enrich chat prompts and resolve {{user.<key>}} agent placeholders. Sends
-  # directory data to the configured LLM, so off by default. Single-tenant only.
+  # directory data to the configured LLM, so off by default.
   IDP_PROFILE_ENRICHMENT_ENABLED: ""
   # Optional JSON overriding the directory claim aliases per profile field, e.g.
   # '{"department": ["dept", "division"], "country": ["c"]}'.
@@ -1512,26 +1848,64 @@ configMap:
   # SMTP_PASS: ""
   # 'your-email@company.com' SMTP_USER missing used instead
   EMAIL_FROM: ""
-  # Optional comma-separated BCC archive recipients for all emails
+  # Optional comma-separated BCC archive recipients for all emails except sign-in links
   EMAIL_ARCHIVE_BCC_ADDRESSES: ""
-  # MinIO/S3 Configuration override
-  S3_ENDPOINT_URL: ""  # only used if minio is not enabled
+  # "true" turns on sign-in with a link sent by email. Needs the SMTP settings above.
+  MAGIC_LINK_ENABLED: ""
+  # External S3 configuration
+  S3_ENDPOINT_URL: ""  # ignored while objectStore or minio is enabled
   S3_FILE_STORE_BUCKET_NAME: ""
+  # Azure Blob Storage file store (set FILE_STORE_BACKEND: "azure" and
+  # minio.enabled: false). Auth priority: AZURE_STORAGE_CONNECTION_STRING,
+  # then AZURE_STORAGE_ACCOUNT_KEY, then DefaultAzureCredential (AKS Workload
+  # Identity / managed identity). Put the connection string / account key in a
+  # secret rather than here for production.
+  AZURE_FILE_STORE_CONTAINER_NAME: ""
+  AZURE_FILE_STORE_PREFIX: ""
+  AZURE_STORAGE_ACCOUNT_NAME: ""
+  # Derived from the account name when unset; set explicitly for sovereign
+  # clouds (e.g. *.blob.core.usgovcloudapi.net).
+  AZURE_STORAGE_ACCOUNT_URL: ""
   # Gen AI Settings
   GEN_AI_MAX_TOKENS: ""
   LLM_SOCKET_READ_TIMEOUT: "60"
+  IMAGE_SUMMARIZATION_TIMEOUT: "300"
+  CONTEXTUAL_RAG_LLM_TIMEOUT: "180"
   MAX_CHUNKS_FED_TO_CHAT: ""
+  # Usage / cost accounting
+  # Records priced generation spans into the per-user usage ledger (default on).
+  # Set to "false" to disable the recording processor entirely.
+  USER_USAGE_TRACKING_ENABLED: ""
+  # Flat per-image cost in cents when litellm has no price for an image model (default 4).
+  DEFAULT_IMAGE_COST_CENTS: ""
+  # Fallback USD per million tokens when litellm can't price a model (default 0 = free).
+  DEFAULT_LLM_INPUT_COST_PER_MTOK: ""
+  DEFAULT_LLM_OUTPUT_COST_PER_MTOK: ""
   # Query Options
   DOC_TIME_DECAY: ""
   HYBRID_ALPHA: ""
+  # TEMPORARY (self-hosted only, will be removed soon): comma-separated document set
+  # NAMES. When set, the Onyx Search UI returns results only from those sets (chat is
+  # unaffected). Empty = no restriction.
+  FORCED_DOCUMENT_SET_NAMES: ""
   # Don't change the NLP models unless you know what you're doing
   EMBEDDING_BATCH_SIZE: ""
+  # Gemini Embedding 2 (Vertex) requests in flight. The max is the cap for one
+  # process, over all threads, projects and models. Each project and model has
+  # its own limit: it starts at the initial value and adapts to rate limits up
+  # to the max. Empty = defaults (128 and 16).
+  VERTEXAI_EMBEDDING_MAX_CONCURRENCY: ""
+  VERTEXAI_EMBEDDING_INITIAL_CONCURRENCY: ""
   DOCUMENT_ENCODER_MODEL: ""
   NORMALIZE_EMBEDDINGS: ""
   ASYM_QUERY_PREFIX: ""
   ASYM_PASSAGE_PREFIX: ""
   DISABLE_RERANK_FOR_STREAMING: ""
   MODEL_SERVER_PORT: ""
+  # Seconds the API server waits on startup for the model server to load a
+  # self-hosted embedding model, including a download if it is not cached;
+  # "" = 1800. Startup fails when the wait runs out. "0" disables the wait.
+  LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT: ""
   MIN_THREADS_ML_MODELS: ""
   # Indexing Configs
   NUM_INDEXING_WORKERS: ""
@@ -1540,6 +1914,13 @@ configMap:
   INDEXING_WORKER_MEMORY_LIMIT_MB: ""
   INDEXING_WORKER_TRACEMALLOC: ""
   DISABLE_INDEX_UPDATE_ON_SWAP: ""
+  # Index spreadsheets and other tabular files (xlsx, Google Sheets, CSV, TSV)
+  # by title only, with "<content-skipped>" as their content; "" = false
+  SKIP_SPREADSHEET_CONTENT: ""
+  # Re-chunk tabular documents indexed by an older chunking strategy, in place
+  # and without re-crawling the source; "" = false. Only arms the migration: a
+  # stored record stops it once done, so it is safe to leave set.
+  TABULAR_RECHUNK_ENABLED: ""
   # OpenSearch Point-In-Time keep-alive for the reindex/port scan (default 5m)
   PIT_KEEP_ALIVE: ""
   CONTINUE_ON_CONNECTOR_FAILURE: ""
@@ -1548,7 +1929,34 @@ configMap:
   JIRA_SERVER_API_VERSION: ""
   CANVAS_PERMISSION_DOC_SYNC_FREQUENCY: ""
   CANVAS_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  AIRTABLE_ATTACHMENT_SIZE_THRESHOLD: ""
+  DROPBOX_CONNECTOR_SIZE_THRESHOLD: ""
+  ONEDRIVE_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  ONEDRIVE_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  BOX_CONNECTOR_SIZE_THRESHOLD: ""
+  SHAREPOINT_CONNECTOR_SIZE_THRESHOLD: ""
+  OUTLOOK_CONNECTOR_ATTACHMENT_SIZE_THRESHOLD: ""
+  TEAMS_CONNECTOR_ATTACHMENT_SIZE_THRESHOLD: ""
+  TEAMS_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  OUTLOOK_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  BOX_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  BOX_PERMISSION_GROUP_SYNC_FREQUENCY: ""
   GONG_CONNECTOR_START_TIME: ""
+  ZOOM_TRANSCRIPT_LAG_BUFFER_HOURS: ""
+  ZOOM_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  ZOOM_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  LINEAR_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  LINEAR_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  YOUTRACK_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  YOUTRACK_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  EGNYTE_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  EGNYTE_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  ZENDESK_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  ZENDESK_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  AZURE_DATALAKE_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  AZURE_DATALAKE_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  AZURE_DATALAKE_ACL_READ_CONCURRENCY: ""
+  HUBSPOT_PERMISSION_DOC_SYNC_FREQUENCY: ""
   NOTION_CONNECTOR_DISABLE_RECURSIVE_PAGE_LOOKUP: ""
   # Push every successfully indexed public-connector document to an external
   # HTTP endpoint (failures never fail indexing). Intended for non-EE
@@ -1559,18 +1967,48 @@ configMap:
   DOCUMENT_PUSH_TIMEOUT_SECONDS: ""
   # Worker Parallelism
   CELERY_WORKER_DOCPROCESSING_CONCURRENCY: ""
+  # Conversion stage (see celery_worker_docconversion).
+  # The most stub batches of one index attempt in conversion at one time.
+  DOCCONVERSION_WINDOW_BATCHES: ""
+  # Seconds with no dispatch before the watchdog checks a conversion chain.
+  DOCCONVERSION_STALL_SECONDS: ""
   CELERY_WORKER_LIGHT_CONCURRENCY: ""
   CELERY_WORKER_LIGHT_PREFETCH_MULTIPLIER: ""
   CELERY_WORKER_USER_FILE_PROCESSING_CONCURRENCY: ""
+  # Seconds a scheduled run can wait in the queue before it fails (default:
+  # 10800, 3h). Each fire of the task while its run waits restarts this time.
+  # Set the worker threads with celery_worker_scheduled_tasks.concurrency.
+  SCHEDULED_RUN_QUEUE_RESIDENCY_SECONDS: ""
+  # Each scheduled task fires a fixed delay inside this window after its cron
+  # time, so tasks with the same schedule do not start at once (default: 300,
+  # 0 turns it off).
+  SCHEDULED_TASK_FIRE_WINDOW_SECONDS: ""
+  # Time limit in seconds for one group sync (default: JOB_TIMEOUT_SECONDS, 6h);
+  # raise it for a source whose group sync takes longer. A doc permission sync
+  # has no time limit. It stops after an hour without progress.
+  PERMISSION_SYNC_TIMEOUT_SECONDS: ""
+  # Document-index sync beat lock TTL in seconds (default 120); raise it if the
+  # sync pass aborts with "no longer owned" or "Lock not owned on completion".
+  CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT: ""
   # OnyxBot SlackBot Configs
   ONYX_BOT_DISABLE_DOCS_ONLY_ANSWER: ""
   ONYX_BOT_DISPLAY_ERROR_MSGS: ""
   NOTIFY_SLACKBOT_NO_ANSWER: ""
+  # Slack cloud for all Slack features: the bot, the connector, federated
+  # search, Slack OAuth and the Craft Slack app. Default
+  # https://slack.com/api/. Set to https://slack-gov.com/api/ for GovSlack.
+  SLACK_API_URL: ""
   DISCORD_BOT_TOKEN: ""
   DISCORD_BOT_INVOKE_CHAR: ""
   # Logging
   # Optional Telemetry, please keep it on (nothing sensitive is collected)? <3
   DISABLE_TELEMETRY: ""
+  # Limits for the admin log export through the Kubernetes API
+  # (logExport.kubernetes.enabled). Empty uses the defaults: last 100000 lines
+  # per container log, 25 MiB per container log, 500 MiB per export.
+  LOG_EXPORT_KUBERNETES_TAIL_LINES: ""
+  LOG_EXPORT_KUBERNETES_MAX_BYTES_PER_STREAM: ""
+  LOG_EXPORT_KUBERNETES_MAX_TOTAL_BYTES: ""
   # LOG_LEVEL is the global knob for log verbosity across every Onyx process —
   # api_server, model_server, slack/discord bots, AND all Celery workers. Empty
   # (default) -> Python falls back to "info" for the api/model/etc processes;
@@ -1588,16 +2026,23 @@ configMap:
   HARD_DELETE_CHATS: ""
   MAX_ALLOWED_UPLOAD_SIZE_MB: ""
   DEFAULT_USER_FILE_MAX_UPLOAD_SIZE_MB: ""
+  # Code mode: "true" makes most chat tools Python functions. The model calls them
+  # from programs that it runs with execute_code and wait_code. It applies to
+  # every chat in the deployment.
+  CODE_MODE_ENABLED: ""
   # Sandbox config — always "kubernetes" for Helm deployments
   SANDBOX_BACKEND: "kubernetes"
   SANDBOX_NAMESPACE: "onyx-sandboxes"
   SANDBOX_SERVICE_ACCOUNT_NAME: "sandbox"
+  # ONYX_SERVER_URL defaults to the chart's internal API Service when sandbox-proxy renders.
+  # Set an explicit full API base URL, including any path prefix, to override it:
+  # ONYX_SERVER_URL: "https://onyx.example/api"
   SANDBOX_PROXY_CA_SECRET: "sandbox-proxy-ca"
   SANDBOX_PROXY_CA_CONFIGMAP: "sandbox-proxy-ca-bundle"
-
-# -- Craft sandbox RBAC (rendered when configMap.ENABLE_CRAFT=true).
+# -- Sandbox settings (Firecracker and harness sandbox pods).
 craft:
   # Extra SAs (release ns) to also grant sandbox RBAC, e.g. a separate worker SA.
+  # The chart's service account and the api-server's (see logExport) are always bound.
   extraBoundServiceAccounts: []
   # CIDR(s) of any non-pod cluster DNS listener the sandbox must reach for firewall-init.sh's
   # proxy-FQDN getent lookup. A NodeLocal DNS cache is a hostNetwork endpoint (its listen IP is
@@ -1605,7 +2050,9 @@ craft:
   # the kube-dns podSelector in the sandbox-egress NetworkPolicy can't match it; without an allow
   # here its DNS query hits the default-deny and bricks sandbox init. Set this to the actual
   # listener IP(s), e.g. ["169.254.20.10/32"]. Empty (default) = standard CoreDNS, resolved via
-  # the podSelector alone (no NodeLocal DNS).
+  # the podSelector alone (no NodeLocal DNS). GKE Dataplane V2 with kube-dns runs node-local-dns
+  # as pods, which the podSelector matches, so leave this empty there. With Cloud DNS, GKE's
+  # NodeLocal DNSCache listens on the host network (169.254.20.10), so set it.
   dnsExtraCIDRs: []
   # CIDR(s) of the egress proxy when it is NOT a chart-labeled pod. The sandbox-egress NetworkPolicy
   # selects the proxy by pod label (app.kubernetes.io/component: sandbox-proxy), but
@@ -1616,10 +2063,355 @@ craft:
   # Empty (default) = the chart-deployed proxy, covered by the podSelector (incl. the
   # SANDBOX_PROXY_NAMESPACE shared-proxy path); leave empty unless you point at a non-pod proxy.
   proxyExtraCIDRs: []
+  # Check that the Firecracker nodes can run Firecracker. With sandboxRuntime
+  # auto or firecracker, runs one pod per onyx.app/kvm=true sandbox node
+  # (sandboxPod.nodeSelector + tolerations + the onyx.app/kvm taint) and
+  # writes PASS/FAIL/WARN lines to the pod log. No KVM nodes: no pods. A
+  # failed check does not fail the install. See README "Check your nodes for
+  # Firecracker".
+  firecrackerPreflight:
+    enabled: true
+    # Image with POSIX sh, awk, grep and GNU coreutils. Empty = the sandbox
+    # image. The first preflight pod pulls it.
+    image: ""
+    # Extended resource of a KVM device plugin (for example
+    # "devices.kubevirt.io/kvm"). Set it to run the check unprivileged.
+    # Empty = privileged, because the container device cgroup blocks
+    # /dev/kvm otherwise.
+    kvmDeviceResource: ""
+    # Node directory on the filesystem that will hold sandbox data. The
+    # reflink and free disk checks run here. Empty = craft.hostAgent.dataDir.
+    scratchHostPath: ""
+    # Free disk below this is a WARN.
+    minFreeDiskGi: 50
+  # How sandboxes run. The chart sets SANDBOX_RUNTIME to this value for the
+  # backend and sandbox-proxy. Mirrors the Terraform craft_sandbox_runtime.
+  # - "auto" (default): Firecracker on the onyx.app/kvm=true nodes, when the
+  #   chart has every input: auth.sandboxNodeRegistration and a stable,
+  #   beta, cloud or nightly-latest release tag (global.version or the chart
+  #   appVersion; not "latest", "edge", "beta" or a dev build), or
+  #   craft.hostAgent.image.tag and a root drive tag.
+  #   Then the chart deploys the host agent below, sandbox-proxy and the
+  #   egress certificates. Without KVM nodes
+  #   the agent has no pods and Firecracker serves no sandbox; the sandbox
+  #   tools then run in harness sandbox pods (harnessSandbox.enabled). Without
+  #   the inputs, the chart renders no Firecracker parts. With Onyx images
+  #   before v6.0.0 (global.version, or the chart appVersion when
+  #   global.version is "latest", or api.image.tag or
+  #   celery_shared.image.tag), "auto" acts as "pod". A published chart
+  #   has the newest stable Onyx tag as its appVersion, so the default
+  #   "latest" needs no pin. "edge" and "beta" need explicit image tags.
+  # - "firecracker": the same parts always; the chart fails on a missing input.
+  # - "pod": no Firecracker. The sandbox tools run in harness sandbox pods.
+  # - "off": no sandbox parts.
+  sandboxRuntime: auto
+  # Firecracker host agent: a privileged DaemonSet with hostPID on the
+  # Firecracker sandbox nodes. Rendered with Firecracker (see sandboxRuntime).
+  # Flags: microvm/README.md.
+  hostAgent:
+    # Own namespace, with Pod Security "privileged". It must differ from the
+    # release namespace and configMap.SANDBOX_NAMESPACE.
+    namespace: onyx-sandbox-runtime
+    # false: you create the namespace (with the Pod Security labels).
+    createNamespace: true
+    image:
+      repository: onyxdotapp/craft-fc-host-agent
+      # Empty = the Onyx release tag (global.version without "-dev", else the
+      # chart appVersion, when pinned).
+      tag: ""
+      pullPolicy: IfNotPresent
+    # Pull secrets for a private agent image, for example [{name: regcred}].
+    # They must exist in the agent namespace: the release imagePullSecrets
+    # are not used here (Secrets are namespaced).
+    imagePullSecrets: []
+    # Empty = sandboxPod.nodeSelector (or onyx.app/workload=sandbox) plus
+    # onyx.app/kvm=true, the label Terraform puts on Firecracker node pools.
+    nodeSelector: {}
+    # Empty = sandboxPod.tolerations (or the workload=sandbox taint). The chart
+    # always adds the onyx.app/kvm=true:NoSchedule toleration (the taint that
+    # Terraform puts on Firecracker nodes).
+    tolerations: []
+    # Same path on the node and in the container. On a filesystem without
+    # reflink (for example ext4), the agent makes a sparse XFS loop store
+    # (<dataDir>/.craft-fc-store.img) and mounts it at dataDir; the node
+    # kernel needs the loop driver and XFS. An XFS disk with reflink at
+    # dataDir is faster.
+    dataDir: /var/lib/craft-fc
+    loopStore:
+      # Size of a new loop store image (CRAFT_FC_LOOP_STORE_GIB). Empty = the
+      # agent default: the free space less 1/5 of the disk, 20 GiB to 4 TiB.
+      # An existing image keeps its size.
+      sizeGiB: ""
+    # Jailer UID/GID range, one per VM. Keep it clear of node users.
+    uidBase: 1000000
+    uidCount: 65536
+    # mTLS listener for the api_server.
+    listenPort: 7443
+    # Guest vsock ports that Dial allows (app preview, browser service). The agent always refuses the daemon port.
+    dialPorts: "3010,3011"
+    # Most open egress relay connections per VM; the agent closes new ones
+    # over the cap.
+    relayMaxConns: 256
+    # Most open egress relay connections of all VMs on the node together.
+    # Each one uses up to about 100 KiB of agent memory, so keep
+    # resources.limits.memory above 256Mi + relayMaxConnsNode x 100 KiB
+    # (2048: about 456Mi).
+    relayMaxConnsNode: 2048
+    # Most open Dial streams per VM; more fail with DIAL_LIMIT.
+    dialMaxStreams: 64
+    # Most VMs per node, template build VMs included (--max-vms). Over it,
+    # Create refuses with CAPACITY_VM_SLOTS and placement tries the next node.
+    # On nested virtualization (for example m8i.4xlarge), more than 64 VMs of
+    # 2 vCPU make random running VMs fail, so the default is 60. On bare
+    # metal, raise it or set 0 (no cap).
+    maxVms: 60
+    # memory.max of the host slice of all VMs (fcvms.slice), in percent of
+    # the node's memory; the agent sets it at start (--slice-memory-percent).
+    # Idle guests give memory back, so the agent can start more VMs than the
+    # node holds. When they use it again, the kernel then kills a VM inside
+    # the slice, not kubelet or containerd. Keep the rest for kubelet,
+    # containerd, the host agent and the system. 0: no limit (the agent
+    # removes a limit of an earlier start).
+    sliceMemoryPercent: 85
+    # Admission charge of a starting VM (--starting-mem-divisor, 1 to 16): its
+    # guest memory (8 GiB) divided by this value. Running VMs count at what
+    # they use. 2 lets twice as many VMs start at once. If many VMs then use
+    # all their memory, the kernel kills a VM in the slice
+    # (sliceMemoryPercent; alert CraftFcVMOOMKills). Set 1 to count each
+    # starting VM at its full size.
+    startingMemDivisor: 2
+    # Comma-separated DNS or URI SANs; the client certificate must have one.
+    # Empty = the client certificate name with chart-made certificates, or
+    # any certificate that the client CA (tls ca.crt) signed with existingSecret.
+    clientAllowedSans: ""
+    # host:port the agent clients dial, sent with the node key registration.
+    # Empty = the pod IP and listenPort.
+    advertiseAddress: ""
+    # Empty = the in-cluster api_server URL (the sandbox callback URL).
+    apiServerUrl: ""
+    # mTLS between the agents and their clients. With both existingSecret
+    # values empty, the chart makes a CA, the agent certificate and the client
+    # certificate (10 years), and keeps them on upgrade with Helm lookup. It
+    # makes a new set when the agent DNS names change, a Secret is gone, or
+    # the set is in its last 30 days, and then restarts the api_server and the
+    # heavy and scheduled-tasks workers. Renders without cluster access (helm
+    # template, Argo CD) make a new set each time: use existingSecret there.
+    # Set both, or neither.
+    tls:
+      # A Secret in the agent namespace with tls.crt and tls.key (the agent
+      # certificate) and ca.crt (the CA of the client certificates).
+      existingSecret: ""
+    # The agent clients: api_server, and the heavy and scheduled-tasks workers.
+    client:
+      # A Secret in the release namespace with tls.crt and tls.key (the client
+      # certificate, signed by the CA in tls ca.crt) and ca.crt (the CA of the
+      # agent certificates).
+      existingSecret: ""
+      # Name to verify in the agent certificate. The clients dial pod IPs, so
+      # set this unless the agent certificates carry the pod IPs. Empty with
+      # chart-made certificates = the agent Service name
+      # (<release>-craft-fc-host-agent.<namespace>.svc); a value here is added
+      # to the chart-made certificate.
+      tlsServerName: ""
+    # mTLS between the agent egress relays and sandbox-proxy. The relays
+    # dial the proxy relay port (relayTls.port), check the proxy certificate,
+    # and show a client certificate; a failed handshake fails the connection
+    # (no plain TCP fallback). The proxy accepts only that client certificate
+    # and still checks the signed token. Only the agent namespace reaches the
+    # relay port; pod sandboxes keep the plain proxy port (which stays open to
+    # the agents for rolling upgrades). With both
+    # existingSecret values empty, the chart makes a relay CA, the proxy and
+    # relay certificates (10 years), keeps them on upgrade with Helm lookup,
+    # and renews them like the agent set above. A new set restarts
+    # sandbox-proxy; the agents and the proxy also load changed files at
+    # their next connection.
+    # Set both existingSecret values, or neither.
+    relayTls:
+      # false: the relays send their tokens to the plain proxy port. Also set
+      # false if craft.hostAgent.image.tag pins an agent without the
+      # --egress-proxy-tls-* flags (before this chart): it does not start.
+      enabled: true
+      port: 8443
+      # A Secret in the agent namespace with tls.crt and tls.key (the relay
+      # client certificate) and ca.crt (the CA of the proxy certificate).
+      existingSecret: ""
+      # A Secret in the release namespace with tls.crt and tls.key (the proxy
+      # certificate) and ca.crt (the CA of the relay client certificates).
+      proxyExistingSecret: ""
+      # Name the relays verify in the proxy certificate. Empty = the
+      # sandbox-proxy host (configMap.SANDBOX_PROXY_HOST, else the Service
+      # FQDN); a value here is added to the chart-made certificate.
+      serverName: ""
+      # Comma-separated DNS or URI SANs; the relay certificate must have one.
+      # Empty = the relay certificate name with chart-made certificates, or
+      # any certificate that the relay CA (proxyExistingSecret ca.crt) signed.
+      clientAllowedSans: ""
+    # Secret in the agent namespace with the registration key: the key name
+    # in auth.sandboxNodeRegistration.secretKeys.SANDBOX_NODE_REGISTRATION_SECRET
+    # (default sandbox_node_registration_secret). Empty = the chart copies
+    # auth.sandboxNodeRegistration.values into the agent namespace.
+    registrationExistingSecret: ""
+    # VMs run in a host systemd slice, outside this container's limits. The
+    # agent itself serves the API and relays VM egress.
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
+    priorityClassName: ""
+    terminationGracePeriodSeconds: 30
+    # Drain: the agent reads its own Node and refuses new VMs while the Node
+    # has one of these taint keys (kubectl cordon and kubectl drain set
+    # node.kubernetes.io/unschedulable; the cluster autoscaler sets
+    # ToBeDeletedByClusterAutoscaler and does not cordon). The api_server
+    # then saves and stops the VMs on the node. The chart gives the agent a
+    # ServiceAccount with "get" on nodes. false: no RBAC; only the manual
+    # drain (SetDrain).
+    drainWatch:
+      enabled: true
+      # Comma-separated taint keys.
+      taints: "node.kubernetes.io/unschedulable,ToBeDeletedByClusterAutoscaler"
+      pollInterval: 10s
+    # Scale-down guard: VMs are not pods, so the cluster autoscaler (GKE,
+    # AKS, EKS cluster-autoscaler) sees a node with VMs as empty. While the
+    # node runs VMs, the agent sets the Node annotation
+    # cluster-autoscaler.kubernetes.io/scale-down-disabled=true. It removes
+    # the annotation when the node has had no VMs for grace. The agent never
+    # removes a value that it did not set. The chart gives the agent "get"
+    # and "patch" on nodes, and a ValidatingAdmissionPolicy (when the cluster
+    # serves admissionregistration.k8s.io/v1) limits the patch to these
+    # annotations. false: no patch RBAC; remove an annotation that is left on
+    # a node by hand (microvm/RUNBOOKS.md).
+    scaleDownGuard:
+      enabled: true
+      grace: 10m
+    # Node demand: the scale-down guard keeps a node with VMs, but VMs are
+    # not pods, so the cluster autoscaler never adds a KVM node for them.
+    # With this on, the chart runs a Deployment of pause pods on the KVM
+    # nodes (one per node, low priority), and the heavy worker sets its
+    # replicas every 30 s to
+    #   clamp(ceil((VM slots in use + headroomVms) / maxVms), minNodes, maxNodes)
+    # over the live nodes that accept new VMs, never below the nodes that run
+    # VMs, plus one for each pause pod on a node that takes no new VM (stale,
+    # or draining with VMs). A pending pause pod makes the autoscaler add a
+    # node; a node without a pause pod and without VMs can go. The node group
+    # maximum is the real cap. The heavy worker's ServiceAccount
+    # (serviceAccount.name, plus craft.extraBoundServiceAccounts) gets "get"
+    # and "patch" on this Deployment's scale, and "list" on pods in the agent
+    # namespace. Needs maxVms above 0, Celery beat and the heavy worker (not
+    # vectorDB.enabled=false), and a cluster autoscaler on the KVM node group.
+    nodeDemand:
+      enabled: false
+      # Free VM slots to keep on top of the slots in use.
+      headroomVms: 30
+      minNodes: 1
+      maxNodes: 1000
+      # Empty = a chart PriorityClass with value `priority`. Keep the value
+      # above the autoscaler --expendable-pods-priority-cutoff (default -10):
+      # pods below it never add nodes.
+      priorityClassName: ""
+      priority: -1
+      image:
+        repository: registry.k8s.io/pause
+        tag: "3.10"
+        pullPolicy: IfNotPresent
+      # They must exist in the agent namespace.
+      imagePullSecrets: []
+      # Small, so a pause pod fits on a new node next to the DaemonSets.
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 16Mi
+    # Root drive of the VMs. An init container copies the drive into
+    # <dataDir>/rootfs and the agent builds its node template from it at
+    # start (--rootfs-dir).
+    rootfs:
+      # Tag of the craft-runtime image that the drive was built from. The
+      # chart pulls the drive rootfs-<version> and sets
+      # configMap.SANDBOX_FC_TEMPLATE to <version> (a configMap value wins).
+      # Empty = the Onyx release tag, like image.tag above.
+      version: ""
+      image:
+        repository: onyxdotapp/craft-fc-artifacts
+        # Empty = rootfs-<version>. If you set it, also set
+        # configMap.SANDBOX_FC_TEMPLATE to the source image tag of that drive.
+        tag: ""
+        pullPolicy: IfNotPresent
+      # The init container copies about 4 GiB once per drive version.
+      resources: {}
+    # Egress CA. The root drive has no CA. The agent reads the
+    # sandbox-proxy CA from this ConfigMap at each Create (cached 30s) and
+    # the guest daemon installs it at Init. The chart gives the agent "get"
+    # on that one ConfigMap. false: VMs trust only a CA built into the drive.
+    egressCA:
+      enabled: true
+      # Empty = configMap.SANDBOX_NAMESPACE, where sandbox-proxy writes it.
+      namespace: ""
+      # Empty = configMap.SANDBOX_PROXY_CA_CONFIGMAP (sandbox-proxy-ca-bundle).
+      configMapName: ""
+      key: ca.crt
+    # Extra host-agent flags, for example ["--max-scratch-gib=200"].
+    extraArgs: []
+    # Prometheus metrics on a plain HTTP port (--metrics-listen). With
+    # monitoring.serviceMonitors.enabled the chart also makes a ServiceMonitor
+    # in the agent namespace. Auth is the api_server /metrics auth: the
+    # auth.metricsAuth token, or none with configMap.DISABLE_METRICS_AUTH=true.
+    # With neither, every scrape gets 401.
+    metrics:
+      enabled: false
+      port: 9464
+      # Secret in the agent namespace with the auth.metricsAuth token, under
+      # the key in auth.metricsAuth.secretKeys.METRICS_AUTH_TOKEN. Empty = the
+      # chart copies auth.metricsAuth.values into the agent namespace.
+      # Required when auth.metricsAuth uses existingSecret.
+      authExistingSecret: ""
+      # NetworkPolicy sources for the metrics port. Empty = Prometheus
+      # Operator pods (app.kubernetes.io/name=prometheus) in the release
+      # namespace. Set it if Prometheus runs in another namespace.
+      networkPolicyFrom: []
+      # Prometheus job label of the agent series, for the alert rules and the
+      # dashboard. Empty = the agent Service name (the chart ServiceMonitor).
+      # Set it if another scrape configuration collects the agent metrics.
+      job: ""
+    # Alert rules (monitoring.prometheusRules.enabled). The thresholds are
+    # proposed defaults; tune them per deployment.
+    alerts:
+      # Each alert links to <runbookUrl>#<alert name in lower case>.
+      runbookUrl: https://docs.onyx.app/deployment/kubernetes/craft-firecracker-operations
+      # Labels added to every rule (for example team or routing labels).
+      extraLabels: {}
+      # Seconds since the api_server last accepted a node state report. The
+      # api_server stops placing VMs on a node that reported before after
+      # SANDBOX_FC_NODE_REPORT_TIMEOUT_SECONDS (default 180). Needs the
+      # agent's state reports on (--state-report-interval > 0, the default).
+      nodeReportStaleSeconds: 300
+      # Failed Creates (start failed after admission) / admitted Creates, 15 m.
+      createFailureRatio: 0.2
+      # Capacity refusals per node and reason in 15 m.
+      admissionRefusals: 10
+      # Failed CaptureSession, UploadCapture or RestoreSession calls per node in 30 m.
+      sessionTransferFailures: 3
+      # Failed egress relay connections (over_cap, upstream_failed) / VM
+      # connections (accepted, over_cap), 10 m.
+      relayErrorRatio: 0.1
+      # MemAvailable / MemTotal of the node.
+      memoryAvailableRatio: 0.1
 
-# -- Sandbox Pod scheduling (rendered into the sandbox-pod PodTemplate).
-# Image/resources/ports come from the configMap.SANDBOX_* keys.
+# -- Sandbox pod settings. harnessSandbox falls back to these tolerations, and
+# the Firecracker preflight check uses its scheduling.
 sandboxPod:
+  # Onyx tests the default runtime with NET_ADMIN and iptables enabled.
+  # If you change either setting, verify sandbox isolation and network restrictions.
+  # Allow proxy traffic; block direct internet, DNS, internal services, nodes,
+  # and cloud metadata over IPv4 and IPv6.
+  # Optional, cluster-provided RuntimeClass (for example gvisor or kata).
+  runtimeClassName: ""
+  # Install firewall rules using NET_ADMIN. If false, the cluster must enforce
+  # proxy-only access from pod creation. Runtime isolation alone is not enough.
+  netAdminLockdown: true
   nodeSelector:
     onyx.app/workload: sandbox
   tolerations:
@@ -1628,13 +2420,75 @@ sandboxPod:
       value: sandbox
       effect: NoSchedule
 
+# -- Harness sandbox pods: the container backend of chat sandbox tools, for
+# clusters without KVM nodes. One pod per user sandbox, from the
+# harness-sandbox-pod PodTemplate, running the craft-runtime container image.
+# Renders with craft.sandboxRuntime auto or pod (not firecracker or off), on
+# Onyx v6 and later, and not in Lite mode (vectorDB.enabled=false has no
+# Celery beat or heavy worker to stop idle pods). With auto, a sandbox starts on
+# Firecracker while a KVM node serves the template, else on a pod. A running
+# sandbox stays on its backend until it stops.
+# The chart sets SANDBOX_CONTAINER_HARNESS, SANDBOX_HARNESS_IMAGE and
+# SANDBOX_HARNESS_DAEMON_PORT from these values. Set these optional backend
+# settings under configMap:
+#   SANDBOX_POD_CPU_REQUEST / SANDBOX_POD_CPU_LIMIT (1000m / 2000m),
+#   SANDBOX_POD_MEMORY_REQUEST / SANDBOX_POD_MEMORY_LIMIT (2Gi / 10Gi),
+#   SANDBOX_POD_EPHEMERAL_STORAGE_REQUEST / _LIMIT (5Gi / 20Gi): pod size.
+#   SANDBOX_HARNESS_START_TIMEOUT_SECONDS (120): time limit of a pod start.
+#   SANDBOX_HARNESS_IDLE_TIMEOUT_SECONDS (900): idle time before a pod is
+#   saved and deleted.
+#   SANDBOX_HARNESS_POD_TEMPLATE (harness-sandbox-pod): the PodTemplate name.
+# The kubelet podPidsLimit is the only process limit of a pod.
+harnessSandbox:
+  enabled: true
+  image:
+    repository: onyxdotapp/craft-runtime
+    # Empty: "<global.version or appVersion>-container".
+    tag: ""
+    # Empty: global.pullPolicy.
+    pullPolicy: ""
+  # Optional, cluster-provided RuntimeClass, for example "gvisor" (GKE
+  # Sandbox). gVisor has partial iptables support: set
+  # sandboxPod.netAdminLockdown=false and use a CNI that enforces
+  # NetworkPolicy (for example Dataplane V2). Add the RuntimeClass overhead
+  # to the node memory budget.
+  runtimeClassName: ""
+  # The guest daemon's TLS port in each pod.
+  daemonPort: 8052
+  # Scheduling. No nodeSelector by default, so the pods run on any node; the
+  # default affinity prefers a dedicated sandbox pool (onyx.app/workload=sandbox).
+  nodeSelector: {}
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - key: onyx.app/workload
+                operator: In
+                values: ["sandbox"]
+  # Empty: sandboxPod.tolerations.
+  tolerations: []
+  volumes:
+    tmpSizeLimit: 5Gi
+    skillsSizeLimit: 2Gi
+    shmSizeLimit: 1Gi
+  # More NetworkPolicy peers (`from` entries) that may reach the daemon port.
+  extraDaemonClients: []
+
 # -- Sandbox egress proxy.
 sandboxProxy:
-  # Allow IPv6 (::/0 minus link-local/IMDS) egress from the proxy. OFF by default: the AWS
-  # VPC CNI network-policy agent intermittently fails to program IPv6 ipBlocks into the
-  # egress eBPF map (EINVAL), leaving it empty and fail-closed (proxy pods crash-loop), and
-  # single-stack IPv4 clusters have no IPv6 egress to gate. Enable ONLY on dual-stack
-  # clusters, where an Egress policy without an IPv6 allow silently drops all IPv6 egress.
+  # Explicit IPv6-only mode. Existing installations retain IPv4 listeners.
+  listenHost: "0.0.0.0"
+  # Requires restricted pod ingress; the proxy still checks sandbox identity.
+  allowGlobalClients: false
+  # Deny sandbox requests to these VPC, pod, Service, and node networks.
+  # Required for IPv6 or global clients, including globally routable internal ranges.
+  internalCIDRs: []
+  # Allow public IPv6 egress from the proxy; requires internalCIDRs.
+  # Enable for IPv6-only clusters. This does not select the sandbox address family.
+  # Listeners and Services must use the primary pod IP family; secondary IPv6
+  # sandbox addresses on IPv4-primary dual-stack clusters are not supported.
   egressAllowIPv6: false
   replicaCount: 2
   terminationGracePeriodSeconds: 200

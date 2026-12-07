@@ -2,8 +2,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from tests.integration.common_utils.reset import downgrade_postgres
-from tests.integration.common_utils.reset import upgrade_postgres
+from tests.integration.common_utils.reset import downgrade_postgres, upgrade_postgres
 
 
 class ToolSeedingExpectedResult(BaseModel):
@@ -39,12 +38,6 @@ EXPECTED_TOOLS = {
         in_code_tool_id="KnowledgeGraphTool",
         user_id=None,
     ),
-    "PythonTool": ToolSeedingExpectedResult(
-        name="python",
-        display_name="Code Interpreter",
-        in_code_tool_id="PythonTool",
-        user_id=None,
-    ),
     "ResearchAgent": ToolSeedingExpectedResult(
         name="research_agent",
         display_name="Research Agent",
@@ -62,12 +55,6 @@ EXPECTED_TOOLS = {
         name="MemoryTool",
         display_name="Add Memory",
         in_code_tool_id="MemoryTool",
-        user_id=None,
-    ),
-    "CodingAgentTool": ToolSeedingExpectedResult(
-        name="coding_agent",
-        display_name="Coding Agent",
-        in_code_tool_id="CodingAgentTool",
         user_id=None,
     ),
 }
@@ -110,8 +97,8 @@ def test_tool_seeding_migration() -> None:
         )
         tools = result.fetchall()
 
-        assert len(tools) == 11, (
-            f"Should have created exactly 11 builtin tools, got {len(tools)}"
+        assert len(tools) == 9, (
+            f"Should have created exactly 9 builtin tools, got {len(tools)}"
         )
 
         def validate_tool(expected: ToolSeedingExpectedResult) -> None:
@@ -142,9 +129,6 @@ def test_tool_seeding_migration() -> None:
         # Check KnowledgeGraphTool
         validate_tool(EXPECTED_TOOLS["KnowledgeGraphTool"])
 
-        # Check PythonTool
-        validate_tool(EXPECTED_TOOLS["PythonTool"])
-
         # Check ResearchAgent (Deep Research as a tool)
         validate_tool(EXPECTED_TOOLS["ResearchAgent"])
 
@@ -153,5 +137,3 @@ def test_tool_seeding_migration() -> None:
 
         # Check MemoryTool
         validate_tool(EXPECTED_TOOLS["MemoryTool"])
-
-        validate_tool(EXPECTED_TOOLS["CodingAgentTool"])

@@ -1,42 +1,49 @@
 import functools
 from collections.abc import Callable
-from typing import Any
-from typing import Optional
-from typing import TypeVar
+from typing import Any, Optional, TypeVar
 
 from slack_sdk import WebClient
-from sqlalchemy.orm import Session
 
 from onyx.auth.users import get_anonymous_user
-from onyx.chat.models import ChatBasicResponse
-from onyx.chat.process_message import gather_stream
-from onyx.chat.process_message import handle_stream_message_objects
-from onyx.configs.constants import DEFAULT_PERSONA_ID
-from onyx.configs.constants import MessageType
-from onyx.configs.onyxbot_configs import ONYX_BOT_DISABLE_DOCS_ONLY_ANSWER
-from onyx.configs.onyxbot_configs import ONYX_BOT_DISPLAY_ERROR_MSGS
-from onyx.configs.onyxbot_configs import ONYX_BOT_NUM_RETRIES
-from onyx.configs.onyxbot_configs import ONYX_BOT_REACT_EMOJI
-from onyx.context.search.models import BaseFilters
-from onyx.context.search.models import Tag
-from onyx.db.models import SlackChannelConfig
-from onyx.db.models import User
+from onyx.chat.models import ChatFullResponse
+from onyx.chat.process_message import run_chat_turn
+from onyx.configs.constants import DEFAULT_PERSONA_ID, MessageType
+from onyx.configs.onyxbot_configs import (
+    ONYX_BOT_DISABLE_DOCS_ONLY_ANSWER,
+    ONYX_BOT_DISPLAY_ERROR_MSGS,
+    ONYX_BOT_NUM_RETRIES,
+    ONYX_BOT_REACT_EMOJI,
+)
+from onyx.context.search.models import BaseFilters, Tag
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.models import Persona, SlackChannelConfig, User
 from onyx.db.persona import get_persona_by_id
-from onyx.db.users import get_user_by_email
+from onyx.db.users import get_or_create_slack_service_account, get_user_by_email
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
+from onyx.integrations.models import ApprovalMode
 from onyx.onyxbot.slack.blocks import build_slack_response_blocks
 from onyx.onyxbot.slack.constants import SLACK_CHANNEL_REF_PATTERN
-from onyx.onyxbot.slack.models import SlackMessageInfo
-from onyx.onyxbot.slack.models import ThreadMessage
-from onyx.onyxbot.slack.utils import get_channel_from_id
-from onyx.onyxbot.slack.utils import get_channel_name_from_id
-from onyx.onyxbot.slack.utils import respond_in_thread_or_channel
-from onyx.onyxbot.slack.utils import SlackRateLimiter
-from onyx.onyxbot.slack.utils import update_emote_react
-from onyx.server.query_and_chat.models import ChatSessionCreationRequest
-from onyx.server.query_and_chat.models import MessageOrigin
-from onyx.server.query_and_chat.models import SendMessageRequest
+from onyx.onyxbot.slack.models import SlackMessageInfo, ThreadMessage
+from onyx.onyxbot.slack.utils import (
+    SlackRateLimiter,
+    get_channel_from_id,
+    get_channel_name_from_id,
+    respond_in_thread_or_channel,
+    update_emote_react,
+)
+from onyx.server.query_and_chat.models import (
+    ChatSessionCreationRequest,
+    MessageOrigin,
+    SendMessageRequest,
+)
+from onyx.server.query_and_chat.token_limit import check_token_rate_limits
+from onyx.tools.constants import SEARCH_TOOL_ID
+from onyx.tools.models import CapabilityEntry, ToolOptions
+from onyx.tools.tool_implementations.search.search_tool import SearchTool
 from onyx.utils.logger import OnyxLoggingAdapter
 from onyx.utils.retry_wrapper import retry_builder
+from shared_configs.contextvars import CURRENT_USER_ID_CONTEXTVAR
 
 srl = SlackRateLimiter()
 
@@ -142,7 +149,6 @@ def handle_regular_answer(
     client: WebClient,
     channel: str,
     logger: OnyxLoggingAdapter,
-    db_session: Session,
     feedback_reminder_id: str | None,
     num_retries: int = ONYX_BOT_NUM_RETRIES,
     should_respond_with_error_msgs: bool = ONYX_BOT_DISPLAY_ERROR_MSGS,
@@ -169,11 +175,6 @@ def handle_regular_answer(
     # Otherwise - if not ephemeral or DM to Onyx Bot - we use anonymous user to restrict
     # to public docs.
 
-    if message_info.email:
-        user = get_user_by_email(message_info.email, db_session) or get_anonymous_user()
-    else:
-        user = get_anonymous_user()
-
     target_thread_ts = (
         None
         if send_as_ephemeral and len(message_info.thread_messages) < 2
@@ -191,24 +192,52 @@ def handle_regular_answer(
     if persona_id is None:
         logger.warning("No persona found for channel config, using default persona")
         persona_id = DEFAULT_PERSONA_ID
-    else:
-        persona_name = (
-            slack_channel_config.persona.name
-            if slack_channel_config.persona
-            else persona_id
-        )
-        logger.info("Using persona %s for channel config", persona_name)
 
-    # Load the persona through the user's read-access filter.
-    # ValueError means the user does not have access to this persona
-    try:
-        persona = get_persona_by_id(
-            persona_id=persona_id,
-            user=user,
-            db_session=db_session,
-            is_for_edit=False,
+    # Read everything the answer needs in one short session. The answer opens
+    # its own sessions, so no connection stays checked out across the LLM,
+    # search, rate-limit waits and Slack calls.
+    persona: Persona | None = None
+    usage_user: User | None = None
+    document_set_names: list[str] = []
+    preferred_search_tool_id: int | None = None
+    with get_session_with_current_tenant() as db_session:
+        resolved_user = (
+            get_user_by_email(message_info.email, db_session)
+            if message_info.email
+            else None
         )
-    except ValueError:
+        user = resolved_user or get_anonymous_user()
+
+        # Load the persona through the user's read-access filter.
+        # ValueError means the user does not have access to this persona
+        try:
+            persona = get_persona_by_id(
+                persona_id=persona_id,
+                user=user,
+                db_session=db_session,
+                is_for_edit=False,
+            )
+        except ValueError:
+            pass
+
+        if persona is not None:
+            usage_user = resolved_user or get_or_create_slack_service_account(
+                db_session
+            )
+            document_set_names = [
+                document_set.name for document_set in persona.document_sets
+            ]
+            preferred_search_tool_id = next(
+                (
+                    tool.id
+                    for tool in persona.tools
+                    if tool.in_code_tool_id == SEARCH_TOOL_ID and tool.enabled
+                ),
+                None,
+            )
+
+    # usage_user is set whenever persona is; the check narrows its type.
+    if persona is None or usage_user is None:
         logger.info(
             "Skipping Slack answer: user cannot access persona %s",
             persona_id,
@@ -256,7 +285,11 @@ def handle_regular_answer(
             )
         return False
 
-    document_set_names = [document_set.name for document_set in persona.document_sets]
+    logger.info(
+        "Using persona %s for channel config. Restricting bot to use document sets: %s",
+        persona.name,
+        document_set_names,
+    )
 
     user_message = messages[-1]
     history_messages = messages[:-1]
@@ -301,34 +334,88 @@ def handle_regular_answer(
         new_message_request: SendMessageRequest,
         slack_context_str: str | None,
         onyx_user: User,
-    ) -> ChatBasicResponse:
-        packets = handle_stream_message_objects(
-            new_msg_req=new_message_request,
-            user=onyx_user,
-            bypass_acl=False,
-            additional_context=slack_context_str,
-            slack_context=message_info.slack_context,
-        )
-        answer = gather_stream(packets)
+    ) -> ChatFullResponse:
+        token = CURRENT_USER_ID_CONTEXTVAR.set(str(usage_user.id))
+        try:
+            answer = run_chat_turn(
+                new_msg_req=new_message_request,
+                user=onyx_user,
+                additional_context=slack_context_str,
+                slack_context=message_info.slack_context,
+                # Slack cannot show approval requests, so an action that
+                # would ask is not offered.
+                approval_mode=ApprovalMode.NO_APPROVER,
+            )
+        finally:
+            CURRENT_USER_ID_CONTEXTVAR.reset(token)
 
         if answer.error_msg:
             raise RuntimeError(answer.error_msg)
 
         return answer
 
+    # Same budgets as the chat route, charged to the principal that records
+    # this answer's usage.
+    try:
+        check_token_rate_limits(usage_user)
+    except OnyxError as e:
+        if e.error_code != OnyxErrorCode.RATE_LIMITED:
+            raise
+        logger.info("Skipping Slack answer: usage budget reached")
+        try:
+            respond_in_thread_or_channel(
+                client=client,
+                channel=channel,
+                receiver_ids=target_receiver_ids,
+                text=e.detail,
+                thread_ts=target_thread_ts,
+                send_as_ephemeral=send_as_ephemeral,
+            )
+        finally:
+            if feedback_reminder_id and message_info.sender_id:
+                try:
+                    client.chat_deleteScheduledMessage(
+                        channel=message_info.sender_id,
+                        scheduled_message_id=feedback_reminder_id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Unable to delete scheduled feedback reminder after Slack budget reply"
+                    )
+            if not is_slash_command:
+                update_emote_react(
+                    emoji=ONYX_BOT_REACT_EMOJI,
+                    channel=message_info.channel_to_respond,
+                    message_ts=message_info.msg_to_respond,
+                    remove=True,
+                    client=client,
+                )
+        return False
+
     try:
         filters = BaseFilters(
             source_type=None,
             document_set=document_set_names,
-            tags=channel_tags if channel_tags else None,
+            tags=channel_tags or None,
         )
+
+        # Prefer retrieval when this persona has usable search. Evidence and
+        # citation safeguards still apply when the model chooses to search.
+        if preferred_search_tool_id is not None:
+            with get_session_with_current_tenant() as db_session:
+                search_available = SearchTool.is_available(db_session)
+            if not search_available:
+                preferred_search_tool_id = None
 
         new_message_request = SendMessageRequest(
             message=user_message.message,
-            allowed_tool_ids=None,
-            forced_tool_id=None,
+            tool_options=ToolOptions(
+                preferred=CapabilityEntry(tool_id=preferred_search_tool_id)
+                if preferred_search_tool_id is not None
+                else None,
+                internal_search_filters=filters,
+            ),
             file_descriptors=[],
-            internal_search_filters=filters,
             deep_research=False,
             origin=MessageOrigin.SLACKBOT,
             chat_session_info=ChatSessionCreationRequest(
@@ -347,7 +434,15 @@ def handle_regular_answer(
 
         # If a channel filter was applied but no results were found, override
         # the LLM response to avoid hallucinated answers about unindexed channels
-        if channel_tags and not answer.citation_info and not answer.top_documents:
+        if (
+            channel_tags
+            and any(
+                call.tool_name == SearchTool.NAME and call.search_docs is not None
+                for call in answer.tool_calls
+            )
+            and not answer.citation_info
+            and not answer.top_documents
+        ):
             channel_names = ", ".join(f"#{tag.tag_value}" for tag in channel_tags)
             answer.answer = (
                 f"No indexed data found for {channel_names}. "

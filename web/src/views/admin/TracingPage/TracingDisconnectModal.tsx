@@ -1,25 +1,26 @@
 "use client";
 
 import { useState } from "react";
+import { useTranslations } from "next-intl";
 import { Button, Text } from "@opal/components";
 import { SvgUnplug } from "@opal/icons";
 import { markdown } from "@opal/utils";
-import { Section } from "@/layouts/general-layouts";
-import ConfirmationModalLayout from "@/refresh-components/layouts/ConfirmationModalLayout";
-import { useModalClose } from "@/refresh-components/contexts/ModalContext";
-import { toast } from "@/hooks/useToast";
+import { ConfirmationModalLayout, Section } from "@opal/layouts";
+import { useModalClose } from "@opal/components";
+import { toast } from "@opal/layouts";
 import { disconnectTracingProvider } from "@/lib/tracing/svc";
 import type { TracingDisconnectTarget } from "@/lib/tracing/types";
 
 export interface TracingDisconnectModalProps {
   target: TracingDisconnectTarget;
-  onDisconnected: () => Promise<unknown>;
+  onDisconnected: () => Promise<void>;
 }
 
 export function TracingDisconnectModal({
   target,
   onDisconnected,
 }: TracingDisconnectModalProps) {
+  const t = useTranslations("admin.tracing");
   const onClose = useModalClose();
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -27,11 +28,12 @@ export function TracingDisconnectModal({
     setIsSubmitting(true);
     try {
       await disconnectTracingProvider(target.providerType, target.config);
-      toast.success(`${target.label} disconnected`);
       onClose?.();
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "Unexpected error occurred."
+        error instanceof Error && error.message
+          ? error.message
+          : t("toasts.unexpectedError")
       );
     } finally {
       // Refresh regardless; swallow refresh errors so they can't misreport the
@@ -44,23 +46,24 @@ export function TracingDisconnectModal({
   return (
     <ConfirmationModalLayout
       icon={SvgUnplug}
-      title={`Disconnect ${target.label}`}
-      description="Stop sending LLM call traces to this provider."
+      // A pending request keeps the modal open: its close would otherwise
+      // close whichever modal is open when it finishes.
+      onClose={isSubmitting ? undefined : onClose}
+      title={t("disconnectModal.title", { label: target.label })}
+      description={t("disconnectModal.description")}
       submit={
         <Button
           variant="danger"
           onClick={() => void handleDisconnect()}
           disabled={isSubmitting}
         >
-          Disconnect
+          {t("disconnectModal.submit.label")}
         </Button>
       }
     >
-      <Section alignItems="start" gap={0.5}>
-        <Text color="text-03">
-          {markdown(
-            `LLM call traces will no longer be sent to **${target.label}**. Traces already sent are unaffected.`
-          )}
+      <Section alignItems="start" gap={2}>
+        <Text as="p" color="text-03">
+          {markdown(t("disconnectModal.body", { label: target.label }))}
         </Text>
       </Section>
     </ConfirmationModalLayout>

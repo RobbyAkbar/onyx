@@ -6,40 +6,52 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from fastapi import HTTPException
-from sqlalchemy import event
-from sqlalchemy import pool
-from sqlalchemy.engine import create_engine
-from sqlalchemy.engine import Engine
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import event, pool
+from sqlalchemy.engine import Engine, create_engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from onyx.configs.app_configs import DB_READONLY_PASSWORD
-from onyx.configs.app_configs import DB_READONLY_USER
-from onyx.configs.app_configs import LOG_POSTGRES_CONN_COUNTS
-from onyx.configs.app_configs import LOG_POSTGRES_LATENCY
-from onyx.configs.app_configs import POSTGRES_DB
-from onyx.configs.app_configs import POSTGRES_HOST
-from onyx.configs.app_configs import POSTGRES_PASSWORD
-from onyx.configs.app_configs import POSTGRES_POOL_PRE_PING
-from onyx.configs.app_configs import POSTGRES_POOL_RECYCLE
-from onyx.configs.app_configs import POSTGRES_PORT
-from onyx.configs.app_configs import POSTGRES_TCP_KEEPALIVES
-from onyx.configs.app_configs import POSTGRES_TCP_KEEPALIVES_COUNT
-from onyx.configs.app_configs import POSTGRES_TCP_KEEPALIVES_IDLE
-from onyx.configs.app_configs import POSTGRES_TCP_KEEPALIVES_INTERVAL
-from onyx.configs.app_configs import POSTGRES_USE_NULL_POOL
-from onyx.configs.app_configs import POSTGRES_USER
+from onyx.configs.app_configs import (
+    DB_READONLY_PASSWORD,
+    DB_READONLY_USER,
+    LOG_POSTGRES_CONN_COUNTS,
+    LOG_POSTGRES_LATENCY,
+    POSTGRES_DB,
+    POSTGRES_HOST,
+    POSTGRES_PASSWORD,
+    POSTGRES_POOL_PRE_PING,
+    POSTGRES_POOL_RECYCLE,
+    POSTGRES_PORT,
+    POSTGRES_TCP_KEEPALIVES,
+    POSTGRES_TCP_KEEPALIVES_COUNT,
+    POSTGRES_TCP_KEEPALIVES_IDLE,
+    POSTGRES_TCP_KEEPALIVES_INTERVAL,
+    POSTGRES_USE_NULL_POOL,
+    POSTGRES_USER,
+)
 from onyx.configs.constants import POSTGRES_UNKNOWN_APP_NAME
 from onyx.db.engine.iam_auth import provide_iam_token
 from onyx.db.engine.pg_ssl import pg_ssl_psycopg2_connect_args
+from onyx.db.engine.shard_registry import (
+    ShardRegistry,
+    get_catalog_engine,
+    get_engine_for_shard,
+)
+from onyx.db.engine.shard_routing import get_engine_for_tenant
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
 from onyx.server.utils import BasicAuthenticationError
 from onyx.utils.logger import setup_logger
-from shared_configs.configs import MULTI_TENANT
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
-from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
-from shared_configs.contextvars import get_current_tenant_id
+from shared_configs.configs import (
+    MULTI_TENANT,
+    POSTGRES_DEFAULT_SCHEMA,
+    POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE,
+)
+from shared_configs.contextvars import (
+    CURRENT_TENANT_ID_CONTEXTVAR,
+    get_current_tenant_id,
+)
 
 # Moved is_valid_schema_name here to avoid circular import
 
@@ -188,12 +200,27 @@ if LOG_POSTGRES_CONN_COUNTS:
         logger.debug("Total connection checkins: %s", checkin_count)
 
 
+class EngineProfile(BaseModel):
+    """How the default engine was built, so shard engines can mirror it.
+
+    Recorded at ``init_engine`` time because pool sizing, keepalives and SSL settings
+    are assembled from several sources and a shard engine that diverged from the
+    default would be a subtle production hazard.
+    """
+
+    model_config = ConfigDict(strict=True, frozen=True)
+
+    use_iam: bool
+    engine_kwargs: dict[str, Any]
+
+
 class SqlEngine:
     _engine: Engine | None = None
     _readonly_engine: Engine | None = None
     _lock: threading.Lock = threading.Lock()
     _readonly_lock: threading.Lock = threading.Lock()
     _app_name: str = POSTGRES_UNKNOWN_APP_NAME
+    _engine_profile: EngineProfile | None = None
 
     @classmethod
     def init_engine(
@@ -253,6 +280,8 @@ class SqlEngine:
                 if "max_overflow" in final_engine_kwargs:
                     del final_engine_kwargs["max_overflow"]
             else:
+                # The default shard keeps the configured budget in full. Extra shards
+                # get their own against their own database — see pool_budget_for_shard.
                 final_engine_kwargs["pool_size"] = pool_size
                 final_engine_kwargs["max_overflow"] = max_overflow
                 final_engine_kwargs["pool_pre_ping"] = POSTGRES_POOL_PRE_PING
@@ -269,6 +298,9 @@ class SqlEngine:
                 event.listen(engine, "do_connect", provide_iam_token)
 
             cls._engine = engine
+            cls._engine_profile = EngineProfile(
+                use_iam=use_iam, engine_kwargs=dict(final_engine_kwargs)
+            )
 
     @classmethod
     def init_readonly_engine(
@@ -351,6 +383,17 @@ class SqlEngine:
         return cls._readonly_engine
 
     @classmethod
+    def get_engine_profile(cls) -> EngineProfile:
+        """Pool/auth configuration the default engine was built with.
+
+        Used by the shard registry so additional shard engines are configured
+        identically to the default one.
+        """
+        if not cls._engine_profile:
+            raise RuntimeError("Engine not initialized. Must call init_engine first.")
+        return cls._engine_profile
+
+    @classmethod
     def set_app_name(cls, app_name: str) -> None:
         cls._app_name = app_name
 
@@ -362,10 +405,15 @@ class SqlEngine:
 
     @classmethod
     def reset_engine(cls) -> None:
+        # Shard engines are torn down alongside the default one — a forked child
+        # inheriting a parent's shard connections is the same hazard as inheriting
+        # the parent's default connection.
+        ShardRegistry.reset()
         with cls._lock:
             if cls._engine:
                 cls._engine.dispose()
                 cls._engine = None
+            cls._engine_profile = None
 
     @classmethod
     def reset_readonly_engine(cls) -> None:
@@ -413,13 +461,41 @@ def get_session_with_current_tenant_if_none(
         yield session
 
 
-# Used in multi tenant mode when need to refer to the shared `public` schema
 @contextmanager
-def get_session_with_shared_schema() -> Generator[Session, None, None]:
+def get_catalog_session() -> Generator[Session, None, None]:
+    """Session against the shared `public` catalog tables.
+
+    Always bound to the catalog database, never to the current tenant's shard —
+    `user_tenant_mapping`, `tenant_shard` and friends exist in exactly one place.
+    """
+    engine = get_catalog_engine()
+
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA)
-    with get_session_with_tenant(tenant_id=POSTGRES_DEFAULT_SCHEMA) as session:
-        yield session
-    CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
+    try:
+        if not MULTI_TENANT:
+            session = Session(bind=engine, expire_on_commit=False)
+            try:
+                yield session
+            finally:
+                _safe_close_session(session)
+            return
+
+        with engine.connect().execution_options(
+            schema_translate_map={None: POSTGRES_DEFAULT_SCHEMA}
+        ) as connection:
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                yield session
+            finally:
+                _safe_close_session(session)
+    finally:
+        # Must be in a finally: an exception inside the block previously leaked the
+        # token, leaving the contextvar pinned to `public` for the rest of the task.
+        CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
+
+
+# Deprecated alias. Prefer `get_catalog_session`, which names what it actually does.
+get_session_with_shared_schema = get_catalog_session
 
 
 def _safe_close_session(session: Session) -> None:
@@ -445,14 +521,40 @@ def _safe_close_session(session: Session) -> None:
 def get_session_with_tenant(*, tenant_id: str) -> Generator[Session, None, None]:
     """
     Generate a database session for a specific tenant.
+
+    The tenant selects both the schema (via `schema_translate_map`, below) and the
+    physical database (via the shard registry). With one shard configured the latter
+    resolves to the single default engine.
     """
-    engine = get_sqlalchemy_engine()
-
     if not is_valid_schema_name(tenant_id):
-        raise HTTPException(status_code=400, detail="Invalid tenant ID")
+        raise OnyxError(OnyxErrorCode.BAD_REQUEST, "Invalid tenant ID")
 
+    with _session_on_schema(get_engine_for_tenant(tenant_id), tenant_id) as session:
+        yield session
+
+
+@contextmanager
+def get_session_for_schema_on_shard(
+    *, shard_name: str, schema_name: str
+) -> Generator[Session, None, None]:
+    """Session on one schema of one physical database, with no tenant routing.
+
+    For maintenance that must reach every physical copy of a schema: the template
+    that every shard holds under one name, or both copies of a tenant mid-move.
+    """
+    if not is_valid_schema_name(schema_name):
+        raise OnyxError(OnyxErrorCode.BAD_REQUEST, "Invalid schema name")
+
+    with _session_on_schema(get_engine_for_shard(shard_name), schema_name) as session:
+        yield session
+
+
+@contextmanager
+def _session_on_schema(
+    engine: Engine, schema_name: str
+) -> Generator[Session, None, None]:
     # no need to use the schema translation map for self-hosted + default schema
-    if not MULTI_TENANT and tenant_id == POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE:
+    if not MULTI_TENANT and schema_name == POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE:
         session = Session(bind=engine, expire_on_commit=False)
         try:
             yield session
@@ -461,7 +563,7 @@ def get_session_with_tenant(*, tenant_id: str) -> Generator[Session, None, None]
         return
 
     # Create connection with schema translation to handle querying the right schema
-    schema_translate_map = {None: tenant_id}
+    schema_translate_map = {None: schema_name}
     with engine.connect().execution_options(
         schema_translate_map=schema_translate_map
     ) as connection:
@@ -482,7 +584,7 @@ def get_session() -> Generator[Session, None, None]:
         raise BasicAuthenticationError(detail="User must authenticate")
 
     if not is_valid_schema_name(tenant_id):
-        raise HTTPException(status_code=400, detail="Invalid tenant ID")
+        raise OnyxError(OnyxErrorCode.BAD_REQUEST, "Invalid tenant ID")
 
     with get_session_with_current_tenant() as db_session:
         yield db_session
@@ -501,7 +603,7 @@ def get_db_readonly_user_session_with_current_tenant() -> Generator[
     readonly_engine = get_readonly_sqlalchemy_engine()
 
     if not is_valid_schema_name(tenant_id):
-        raise HTTPException(status_code=400, detail="Invalid tenant ID")
+        raise OnyxError(OnyxErrorCode.BAD_REQUEST, "Invalid tenant ID")
 
     # no need to use the schema translation map for self-hosted + default schema
     if not MULTI_TENANT and tenant_id == POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE:

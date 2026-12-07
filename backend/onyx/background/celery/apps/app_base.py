@@ -3,63 +3,69 @@ import multiprocessing
 import os
 import sys
 import time
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
-from celery import bootsteps  # ty: ignore[unresolved-import]
-from celery import Task
-from celery.app import trace  # ty: ignore[unresolved-import]
+from celery import (
+    Task,
+    bootsteps,
+)
+from celery.app import trace
 from celery.exceptions import WorkerShutdown
-from celery.signals import before_task_publish
-from celery.signals import task_postrun
-from celery.signals import task_prerun
+from celery.signals import before_task_publish, task_postrun, task_prerun
 from celery.states import READY_STATES
 from celery.utils.log import get_task_logger
-from celery.worker import strategy  # ty: ignore[unresolved-import]
-from celery.worker.control import control_command  # ty: ignore[unresolved-import]
+from celery.worker import strategy
+from celery.worker.control import control_command
 from redis.lock import Lock as RedisLock
 from sentry_sdk.integrations.celery import CeleryIntegration
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from onyx.background.celery.apps.task_formatters import CeleryTaskColoredFormatter
-from onyx.background.celery.apps.task_formatters import CeleryTaskJsonFormatter
-from onyx.background.celery.apps.task_formatters import CeleryTaskPlainFormatter
-from onyx.background.celery.celery_utils import celery_is_worker_primary
-from onyx.background.celery.celery_utils import make_probe_path
-from onyx.background.celery.tasks.vespa.document_sync import DOCUMENT_SYNC_PREFIX
-from onyx.background.celery.tasks.vespa.document_sync import DOCUMENT_SYNC_TASKSET_KEY
+from onyx.background.celery.apps.task_formatters import (
+    CeleryTaskColoredFormatter,
+    CeleryTaskJsonFormatter,
+    CeleryTaskPlainFormatter,
+)
+from onyx.background.celery.celery_utils import (
+    celery_is_worker_primary,
+    make_probe_path,
+)
+from onyx.background.celery.tasks.vespa.document_sync import (
+    DOCUMENT_SYNC_PREFIX,
+    DOCUMENT_SYNC_TASKSET_KEY,
+)
 from onyx.configs.app_configs import DISABLE_VECTOR_DB
-from onyx.configs.app_configs import ENABLE_OPENSEARCH_INDEXING_FOR_ONYX
-from onyx.configs.app_configs import ONYX_DISABLE_VESPA
-from onyx.configs.constants import ONYX_CLOUD_CELERY_TASK_PREFIX
-from onyx.configs.constants import OnyxRedisLocks
+from onyx.configs.constants import ONYX_CLOUD_CELERY_TASK_PREFIX, OnyxRedisLocks
 from onyx.db.engine.sql_engine import get_sqlalchemy_engine
-from onyx.document_index.opensearch.client import wait_for_opensearch_with_timeout
-from onyx.document_index.vespa.shared_utils.utils import wait_for_vespa_with_timeout
-from onyx.httpx.httpx_pool import HttpxPool
 from onyx.redis.redis_connector import RedisConnector
 from onyx.redis.redis_connector_delete import RedisConnectorDelete
-from onyx.redis.redis_connector_doc_perm_sync import RedisConnectorPermissionSync
-from onyx.redis.redis_connector_ext_group_sync import RedisConnectorExternalGroupSync
 from onyx.redis.redis_connector_prune import RedisConnectorPrune
 from onyx.redis.redis_document_set import RedisDocumentSet
 from onyx.redis.redis_pool import get_redis_client
 from onyx.redis.redis_usergroup import RedisUserGroup
 from onyx.tracing.setup import setup_tracing
-from onyx.utils.logger import ColoredFormatter
-from onyx.utils.logger import get_json_formatter
-from onyx.utils.logger import get_log_level_from_str
-from onyx.utils.logger import LoggerContextVars
-from onyx.utils.logger import PlainFormatter
-from onyx.utils.logger import setup_logger
-from shared_configs.configs import DEV_LOGGING_ENABLED
-from shared_configs.configs import JSON_LOGGING
-from shared_configs.configs import MULTI_TENANT
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
-from shared_configs.configs import SENTRY_CELERY_TRACES_SAMPLE_RATE
-from shared_configs.configs import SENTRY_DSN
-from shared_configs.configs import TENANT_ID_PREFIX
+from onyx.utils.encryption import validate_encryption_configuration
+from onyx.utils.fleet_telemetry import start_telemetry
+from onyx.utils.logger import (
+    ColoredFormatter,
+    LoggerContextVars,
+    PlainFormatter,
+    SkipFileLoggedFilter,
+    add_file_handlers,
+    cap_third_party_log_levels,
+    get_json_formatter,
+    get_log_level_from_str,
+    setup_logger,
+)
+from shared_configs.configs import (
+    DEV_LOGGING_ENABLED,
+    JSON_LOGGING,
+    MULTI_TENANT,
+    POSTGRES_DEFAULT_SCHEMA,
+    SENTRY_CELERY_TRACES_SAMPLE_RATE,
+    SENTRY_DSN,
+    TENANT_ID_PREFIX,
+)
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 
 logger = setup_logger()
@@ -68,10 +74,12 @@ task_logger = get_task_logger(__name__)
 
 if SENTRY_DSN:
     from onyx.configs.sentry import init_sentry
+    from onyx.utils.telemetry import get_or_generate_uuid
 
     init_sentry(
         traces_sample_rate=SENTRY_CELERY_TRACES_SAMPLE_RATE,
         integrations=[CeleryIntegration()],
+        instance_id_resolver=get_or_generate_uuid,
     )
 else:
     logger.debug("Sentry DSN not provided, skipping Sentry initialization")
@@ -89,7 +97,7 @@ def clear_revoked(state: Any, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
     Intentionally ungated, like Celery's built-in shutdown/terminate/revoke control
     commands: the trust boundary is broker access, not a per-command check.
     """
-    from celery.worker import state as worker_state  # ty: ignore[unresolved-import]
+    from celery.worker import state as worker_state
 
     count = len(worker_state.revoked)
     worker_state.revoked.clear()
@@ -200,6 +208,11 @@ def on_task_postrun(
         f"for tenant_id={tenant_id}" if tenant_id else "",
     )
 
+    _remove_from_taskset(task_id, tenant_id)
+
+
+def _remove_from_taskset(task_id: str, tenant_id: str) -> None:
+    """Drop a finished or revoked task from the taskset its id prefix names."""
     r = get_redis_client(tenant_id=tenant_id)
 
     # NOTE: we want to remove the `Redis*` classes, prefer to just have functions to
@@ -235,53 +248,40 @@ def on_task_postrun(
             RedisConnectorPrune.remove_from_taskset(int(cc_pair_id), task_id, r)
         return
 
-    if task_id.startswith(RedisConnectorPermissionSync.SUBTASK_PREFIX):
-        cc_pair_id = RedisConnector.get_id_from_task_id(task_id)
-        if cc_pair_id is not None:
-            RedisConnectorPermissionSync.remove_from_taskset(
-                int(cc_pair_id), task_id, r
-            )
-        return
-
-    if task_id.startswith(RedisConnectorExternalGroupSync.SUBTASK_PREFIX):
-        cc_pair_id = RedisConnector.get_id_from_task_id(task_id)
-        if cc_pair_id is not None:
-            RedisConnectorExternalGroupSync.remove_from_taskset(
-                int(cc_pair_id), task_id, r
-            )
-        return
-
 
 def on_task_revoked(
     request: Any | None = None,
     **kwds: Any,  # noqa: ARG001
 ) -> None:
-    """Drain the doc-sync taskset when a task is revoked/expired.
+    """Drain the taskset when a task is revoked/expired.
 
     Expired tasks are discarded before running, so task_postrun (which normally
     srem's the taskset) never fires. Without this, the stranded id keeps the
-    taskset non-empty and wedges the sync fence until its 7-day TTL.
+    taskset non-empty and wedges the fence until its 7-day TTL.
     """
-    task_id = getattr(request, "id", None)
+    task_id = getattr(request, "id", None)  # ods: ignore[getattr]
     if not task_id:
         return
 
-    if not task_id.startswith(DOCUMENT_SYNC_PREFIX):
-        return
-
-    request_kwargs = getattr(request, "kwargs", None) or {}
+    request_kwargs = getattr(request, "kwargs", None) or {}  # ods: ignore[getattr]
     tenant_id = cast(str, request_kwargs.get("tenant_id", POSTGRES_DEFAULT_SCHEMA))
-
-    r = get_redis_client(tenant_id=tenant_id)
-    r.srem(DOCUMENT_SYNC_TASKSET_KEY, task_id)
+    _remove_from_taskset(task_id, tenant_id)
 
 
 def on_celeryd_init(
     sender: str,  # noqa: ARG001
-    conf: Any = None,  # noqa: ARG001
-    **kwargs: Any,  # noqa: ARG001
+    conf: Any = None,
+    **kwargs: Any,
 ) -> None:
     """The first signal sent on celery worker startup"""
+
+    # Without -Q, Celery consumes every queue in its table, and a send to a new
+    # queue adds it to that table. Selecting the configured queues keeps the
+    # worker on them. Celery applies an explicit -Q after this signal.
+    if not kwargs["options"].get("queues"):
+        kwargs["instance"].app.amqp.queues.select(
+            [queue.name for queue in conf.task_queues]
+        )
 
     # NOTE(rkuo): start method "fork" is unsafe and we really need it to be "spawn"
     # But something is blocking set_start_method from working in the cloud unless
@@ -309,8 +309,20 @@ def on_celeryd_init(
         "Multiprocessing selected start method: %s", multiprocessing.get_start_method()
     )
 
+    validate_encryption_configuration_or_exit()
+
     # Initialize tracing in workers if credentials are available.
     setup_tracing()
+
+
+def validate_encryption_configuration_or_exit() -> None:
+    """Celery catches an exception raised in a signal handler and starts anyway,
+    so unusable encryption settings must stop the process here."""
+    try:
+        validate_encryption_configuration()
+    except RuntimeError as e:
+        logger.critical("Encryption settings are unusable, stopping: %s", e)
+        raise SystemExit(1) from e
 
 
 def wait_for_redis(sender: Any, **kwargs: Any) -> None:  # noqa: ARG001
@@ -368,6 +380,7 @@ def wait_for_db(sender: Any, **kwargs: Any) -> None:  # noqa: ARG001
     while True:
         try:
             with Session(get_sqlalchemy_engine()) as db_session:
+                # db-ops-outside-db: allow database readiness probe
                 result = db_session.execute(text("SELECT NOW()")).scalar()
                 if result:
                     ready = True
@@ -400,7 +413,7 @@ def on_secondary_worker_init(sender: Any, **kwargs: Any) -> None:  # noqa: ARG00
     logger.info("Running as a secondary celery worker: pid=%s", os.getpid())
 
     # Set up variables for waiting on primary worker
-    WAIT_INTERVAL = 5
+    WAIT_INTERVAL = 1
     WAIT_LIMIT = 60
     r = get_redis_client(tenant_id=POSTGRES_DEFAULT_SCHEMA)
     time_start = time.monotonic()
@@ -428,6 +441,7 @@ def on_secondary_worker_init(sender: Any, **kwargs: Any) -> None:  # noqa: ARG00
 
 
 def on_worker_ready(sender: Any, **kwargs: Any) -> None:  # noqa: ARG001
+    start_telemetry("worker")
     task_logger.info("worker_ready signal received.")
 
     # file based way to do readiness/liveness probes
@@ -439,10 +453,26 @@ def on_worker_ready(sender: Any, **kwargs: Any) -> None:  # noqa: ARG001
     path.touch()
     logger.info("Readiness signal touched at %s.", path)
 
+    # Only a worker command that passes -Q or -X can differ from its configuration.
+    configured: set[str] = {queue.name for queue in sender.app.conf.task_queues}
+    consumed: set[str] = set(sender.app.amqp.queues.consume_from)
+    if missing := sorted(configured - consumed):
+        logger.error(
+            "Worker %s does not consume %s. Tasks sent there stay in the broker. "
+            "Make -Q equal %s, or remove -Q.",
+            hostname,
+            ",".join(missing),
+            ",".join(queue.name for queue in sender.app.conf.task_queues),
+        )
+    if extra := sorted(consumed - configured):
+        logger.warning(
+            "Worker %s consumes %s, which CELERY_WORKER_QUEUES does not give it.",
+            hostname,
+            ",".join(extra),
+        )
+
 
 def on_worker_shutdown(sender: Any, **kwargs: Any) -> None:  # noqa: ARG001
-    HttpxPool.close_all()
-
     hostname: str = cast(str, sender.hostname)
     path = make_probe_path("readiness", hostname)
     path.unlink(missing_ok=True)
@@ -548,6 +578,11 @@ def on_setup_logging(
     root_handler.setFormatter(root_formatter)
     root_logger.addHandler(root_handler)
 
+    root_file_formatter: logging.Formatter = (
+        get_json_formatter()
+        if JSON_LOGGING
+        else PlainFormatter(log_format, datefmt="%m/%d/%Y %I:%M:%S %p")
+    )
     if logfile:
         # Truncate log file if DEV_LOGGING_ENABLED (for clean dev experience)
         if DEV_LOGGING_ENABLED and os.path.exists(logfile):
@@ -557,15 +592,21 @@ def on_setup_logging(
                 pass  # Ignore errors, just proceed with normal logging
 
         root_file_handler = logging.FileHandler(logfile)
-        root_file_formatter: logging.Formatter = (
-            get_json_formatter()
-            if JSON_LOGGING
-            else PlainFormatter(log_format, datefmt="%m/%d/%Y %I:%M:%S %p")
-        )
         root_file_handler.setFormatter(root_file_formatter)
         root_logger.addHandler(root_file_handler)
 
+    # Also write to the onyx log files, which the admin log export collects; on
+    # Kubernetes nothing keeps stdout. setup_logger records are already there.
+    add_file_handlers(
+        root_logger, root_file_formatter, log_filter=SkipFileLoggedFilter()
+    )
+
     root_logger.setLevel(effective_loglevel)
+
+    # Third-party loggers inherit the root logger's level, so a DEBUG root
+    # would otherwise turn their firehoses on; re-cap them against the level
+    # this worker actually runs at.
+    cap_third_party_log_levels(effective_loglevel)
 
     # Emit the diagnostic after the root logger is configured so it goes through
     # the fresh handler at the level we just chose. (Before this point Python's
@@ -590,17 +631,21 @@ def on_setup_logging(
     task_handler.setFormatter(task_formatter)
     task_logger.addHandler(task_handler)
 
+    task_file_formatter: logging.Formatter = (
+        CeleryTaskJsonFormatter()
+        if JSON_LOGGING
+        else CeleryTaskPlainFormatter(log_format, datefmt="%m/%d/%Y %I:%M:%S %p")
+    )
     if logfile:
         # No need to truncate again, already done above for root logger
         task_file_handler = logging.FileHandler(logfile)
         task_file_handler.addFilter(TenantContextFilter())
-        task_file_formatter: logging.Formatter = (
-            CeleryTaskJsonFormatter()
-            if JSON_LOGGING
-            else CeleryTaskPlainFormatter(log_format, datefmt="%m/%d/%Y %I:%M:%S %p")
-        )
         task_file_handler.setFormatter(task_file_formatter)
         task_logger.addHandler(task_file_handler)
+
+    add_file_handlers(
+        task_logger, task_file_formatter, log_filter=TenantContextFilter()
+    )
 
     task_logger.setLevel(effective_loglevel)
     task_logger.propagate = False
@@ -653,30 +698,23 @@ def reset_tenant_id(
 
 def wait_for_document_index_or_shutdown() -> None:
     """
-    Waits for all configured document indices to become ready subject to a
-    timeout.
+    Waits for the document index to become ready subject to a timeout.
 
     Raises WorkerShutdown if the timeout is reached.
     """
     if DISABLE_VECTOR_DB:
-        logger.info(
-            "DISABLE_VECTOR_DB is set — skipping Vespa/OpenSearch readiness check."
-        )
+        logger.info("DISABLE_VECTOR_DB is set — skipping OpenSearch readiness check.")
         return
 
-    if not ONYX_DISABLE_VESPA:
-        if not wait_for_vespa_with_timeout():
-            msg = (
-                "[Vespa] Readiness probe did not succeed within the timeout. Exiting..."
-            )
-            logger.error(msg)
-            raise WorkerShutdown(msg)
+    # Imported here: opensearchpy costs ~18 MB and not every worker needs it.
+    from onyx.document_index.opensearch.client import (
+        wait_for_opensearch_with_timeout,
+    )
 
-    if ENABLE_OPENSEARCH_INDEXING_FOR_ONYX:
-        if not wait_for_opensearch_with_timeout():
-            msg = "[OpenSearch] Readiness probe did not succeed within the timeout. Exiting..."
-            logger.error(msg)
-            raise WorkerShutdown(msg)
+    if not wait_for_opensearch_with_timeout():
+        msg = "[OpenSearch] Readiness probe did not succeed within the timeout. Exiting..."
+        logger.error(msg)
+        raise WorkerShutdown(msg)
 
 
 # File for validating worker liveness
@@ -689,7 +727,7 @@ class LivenessProbe(bootsteps.StartStopStep):
         self.task_tref = None
         self.path = make_probe_path("liveness", worker.hostname)
 
-    def start(self, worker: Any) -> None:
+    def start(self, worker: Any) -> None:  # ty: ignore[invalid-method-override]
         self.task_tref = worker.timer.call_repeatedly(
             15.0,
             self.update_liveness_file,
@@ -697,7 +735,7 @@ class LivenessProbe(bootsteps.StartStopStep):
             priority=10,
         )
 
-    def stop(self, worker: Any) -> None:  # noqa: ARG002
+    def stop(self, worker: Any) -> None:  # noqa: ARG002  # ty: ignore[invalid-method-override]
         self.path.unlink(missing_ok=True)
         if self.task_tref:
             self.task_tref.cancel()
@@ -710,17 +748,22 @@ def get_bootsteps() -> list[type]:
     return [LivenessProbe]
 
 
-# Task modules that require a vector DB (Vespa/OpenSearch).
+# Task modules that require a vector DB (OpenSearch).
 # When DISABLE_VECTOR_DB is True these are excluded from autodiscover lists.
 _VECTOR_DB_TASK_MODULES: set[str] = {
+    # Its runs read chunks from and search the document index.
+    "onyx.background.celery.tasks.suggested_questions",
     "onyx.background.celery.tasks.connector_deletion",
     "onyx.background.celery.tasks.docprocessing",
     "onyx.background.celery.tasks.docfetching",
+    "onyx.background.celery.tasks.docconversion",
     "onyx.background.celery.tasks.pruning",
     "onyx.background.celery.tasks.vespa",
-    "onyx.background.celery.tasks.opensearch_migration",
+    "onyx.background.celery.tasks.cc_pair_ids_backfill",
+    "onyx.background.celery.tasks.tabular_rechunk",
     "onyx.background.celery.tasks.doc_permission_syncing",
     "onyx.background.celery.tasks.hierarchyfetching",
+    "onyx.background.celery.tasks.chat_artifact_indexing",
     # EE modules that are vector-DB-dependent
     "ee.onyx.background.celery.tasks.doc_permission_syncing",
     "ee.onyx.background.celery.tasks.external_group_syncing",

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
 import requests
+from pydantic import BaseModel, ConfigDict, SkipValidation
 
 from onyx.connectors.cross_connector_utils.miscellaneous_utils import time_str_to_utc
-from onyx.tools.tool_implementations.open_url.models import WebContent
-from onyx.tools.tool_implementations.open_url.models import WebContentProvider
+from onyx.server.security.models import configured_server_ssrf_params
+from onyx.tools.tool_implementations.open_url.models import (
+    WebContent,
+    WebContentProvider,
+)
 from onyx.utils.logger import setup_logger
+from onyx.utils.url import mount_ssrf_guard
 
 logger = setup_logger()
 
@@ -22,10 +26,11 @@ _DEFAULT_MAX_WORKERS = 5
 _DEFAULT_TIMEOUT_SECONDS = 55  # 10 max urls, 2 max batches
 
 
-@dataclass
-class ExtractedContentFields:
-    text: str
-    title: str
+class ExtractedContentFields(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    text: SkipValidation[str]
+    title: SkipValidation[str]
     published_date: datetime | None
 
 
@@ -43,6 +48,9 @@ class FirecrawlClient(WebContentProvider):
         }
         self._base_url = base_url
         self._timeout_seconds = timeout_seconds
+        self._session = mount_ssrf_guard(
+            requests.Session(), configured_server_ssrf_params(allow_loopback=True)
+        )
         self._last_error: str | None = None
 
     @property
@@ -56,6 +64,18 @@ class FirecrawlClient(WebContentProvider):
         max_workers = min(_DEFAULT_MAX_WORKERS, len(urls))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             return list(executor.map(self._get_webpage_content_safe, urls))
+
+    def iter_contents(self, urls: Sequence[str]) -> Iterator[WebContent]:
+        if not urls:
+            return
+
+        max_workers = min(_DEFAULT_MAX_WORKERS, len(urls))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(self._get_webpage_content_safe, url) for url in urls
+            ]
+            for future in as_completed(futures):
+                yield future.result()
 
     # This allows the contents call to continue even if one URL fails, and return the results for the other URLs.
     def _get_webpage_content_safe(self, url: str) -> WebContent:
@@ -79,11 +99,13 @@ class FirecrawlClient(WebContentProvider):
             "formats": ["markdown"],
         }
 
-        response = requests.post(
+        response = self._session.post(
             self._base_url,
             headers=self._headers,
             json=payload,
             timeout=self._timeout_seconds,
+            # A redirect would resend the key to another host.
+            allow_redirects=False,
         )
 
         if response.status_code != 200:

@@ -1,23 +1,32 @@
 import io
 import zipfile
 from collections.abc import Sequence
-from typing import TypeVar
-from uuid import UUID
-from uuid import uuid4
+from typing import Literal, TypeVar
+from uuid import UUID, uuid4
 
 import httpx
 from pydantic import BaseModel
 
-from onyx.db.enums import SkillSharePermission
-from onyx.server.features.skill.models import SkillEditableDetailResponse
-from onyx.server.features.skill.models import SkillGroupShareRequest
-from onyx.server.features.skill.models import SkillPatchRequest
-from onyx.server.features.skill.models import SkillPreviewResponse
-from onyx.server.features.skill.models import SkillResponse
-from onyx.server.features.skill.models import SkillShareRequest
-from onyx.server.features.skill.models import SkillsList
-from onyx.server.features.skill.models import SkillUserShareRequest
-from onyx.server.features.skill.models import TransferSkillOwnershipRequest
+from onyx.db.enums import PluginPublishingPolicy, SkillSharePermission
+from onyx.server.features.skill.models import (
+    PluginUploadPreview,
+    PluginUploadResponse,
+    SkillCreateRequest,
+    SkillEditableDetailResponse,
+    SkillGroupShareRequest,
+    SkillPatchRequest,
+    SkillPreviewResponse,
+    SkillPublishRequest,
+    SkillResponse,
+    SkillReviewRequestResponse,
+    SkillShareRequest,
+    SkillsList,
+    SkillUserShareRequest,
+    SkillVersionPreviewResponse,
+    SkillVersionResponse,
+    SkillVersionRestoreRequest,
+    TransferSkillOwnershipRequest,
+)
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.test_models import DATestUser
@@ -33,58 +42,256 @@ def _response_model(
 
 
 def build_minimal_bundle(
-    slug: str,
+    name: str,
     *,
-    name: str | None = None,
     description: str | None = None,
 ) -> bytes:
     """Build a minimal valid skill bundle zip with SKILL.md.
 
-    `name` / `description` are written into the bundle's frontmatter — that's
-    now the canonical source for those fields on the backend, so tests that
-    care about them should pass them here instead of as separate API args.
+    ``name`` and ``description`` are written into the bundle's frontmatter,
+    which is the canonical metadata source.
     """
-    fm_name = name or f"Test Skill {slug}"
-    fm_desc = description or f"Description for {slug}"
+    description = description or f"Description for {name}"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
             "SKILL.md",
-            f"---\nname: {fm_name}\ndescription: {fm_desc}\n---\n\nSkill instructions.",
+            f"---\nname: {name}\ndescription: {description}\n---\n\nSkill instructions.",
         )
     return buf.getvalue()
 
 
 class SkillManager:
     @staticmethod
+    def _post_plugin_zip(
+        user_performing_action: DATestUser, route: str, bundle_bytes: bytes
+    ) -> httpx.Response:
+        headers = dict(user_performing_action.headers)
+        headers.pop("Content-Type", None)
+        response = client.post(
+            f"{API_SERVER_URL}/plugins/{route}",
+            files={
+                "bundle": ("plugin.zip", io.BytesIO(bundle_bytes), "application/zip")
+            },
+            headers=headers,
+        )
+        response.raise_for_status()
+        return response
+
+    @staticmethod
+    def inspect_plugin_upload(
+        user_performing_action: DATestUser, bundle_bytes: bytes
+    ) -> PluginUploadPreview:
+        return _response_model(
+            SkillManager._post_plugin_zip(
+                user_performing_action, "upload/inspect", bundle_bytes
+            ),
+            PluginUploadPreview,
+        )
+
+    @staticmethod
+    def upload_plugin(
+        user_performing_action: DATestUser, bundle_bytes: bytes
+    ) -> PluginUploadResponse:
+        return _response_model(
+            SkillManager._post_plugin_zip(
+                user_performing_action, "upload", bundle_bytes
+            ),
+            PluginUploadResponse,
+        )
+
+    @staticmethod
+    def set_publishing(
+        policy: PluginPublishingPolicy, user_performing_action: DATestUser
+    ) -> None:
+        response = client.patch(
+            f"{API_SERVER_URL}/admin/settings",
+            json={"plugin_publishing": policy.value},
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        assert response.json()["plugin_publishing"] == policy.value
+
+    @staticmethod
+    def list_versions(
+        skill_id: UUID,
+        user_performing_action: DATestUser,
+    ) -> list[SkillVersionResponse]:
+        response = client.get(
+            f"{API_SERVER_URL}/plugins/{skill_id}/versions",
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        return [SkillVersionResponse.model_validate(item) for item in response.json()]
+
+    @staticmethod
+    def preview_version(
+        skill_id: UUID, version_id: UUID, user_performing_action: DATestUser
+    ) -> SkillVersionPreviewResponse:
+        response = client.get(
+            f"{API_SERVER_URL}/plugins/{skill_id}/versions/{version_id}",
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillVersionPreviewResponse)
+
+    @staticmethod
+    def restore_version_response(
+        skill_id: UUID,
+        version_id: UUID,
+        base_version_id: UUID,
+        user_performing_action: DATestUser,
+    ) -> httpx.Response:
+        return client.post(
+            f"{API_SERVER_URL}/plugins/{skill_id}/versions/{version_id}/restore",
+            json=SkillVersionRestoreRequest(base_version_id=base_version_id).model_dump(
+                mode="json"
+            ),
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def restore_version(
+        skill_id: UUID,
+        version_id: UUID,
+        base_version_id: UUID,
+        user_performing_action: DATestUser,
+    ) -> SkillEditableDetailResponse:
+        response = SkillManager.restore_version_response(
+            skill_id, version_id, base_version_id, user_performing_action
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillEditableDetailResponse)
+
+    @staticmethod
+    def publish_response(
+        skill_id: UUID,
+        user_performing_action: DATestUser,
+        base_version_id: UUID | None = None,
+    ) -> httpx.Response:
+        return client.post(
+            f"{API_SERVER_URL}/plugins/{skill_id}/publish",
+            json=SkillPublishRequest(base_version_id=base_version_id).model_dump(
+                mode="json"
+            ),
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def publish(
+        skill_id: UUID,
+        user_performing_action: DATestUser,
+        base_version_id: UUID | None = None,
+    ) -> SkillResponse:
+        response = SkillManager.publish_response(
+            skill_id, user_performing_action, base_version_id
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillResponse)
+
+    @staticmethod
+    def review_response(
+        skill_id: UUID,
+        version_id: UUID,
+        decision: Literal["approve", "deny"],
+        user_performing_action: DATestUser,
+    ) -> httpx.Response:
+        return client.post(
+            f"{API_SERVER_URL}/plugins/{skill_id}/versions/{version_id}/{decision}",
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def review(
+        skill_id: UUID,
+        version_id: UUID,
+        decision: Literal["approve", "deny"],
+        user_performing_action: DATestUser,
+    ) -> SkillResponse:
+        response = SkillManager.review_response(
+            skill_id, version_id, decision, user_performing_action
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillResponse)
+
+    @staticmethod
+    def list_review_requests(
+        user_performing_action: DATestUser,
+    ) -> list[SkillReviewRequestResponse]:
+        response = client.get(
+            f"{API_SERVER_URL}/plugins/review-requests",
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        return [
+            SkillReviewRequestResponse.model_validate(item) for item in response.json()
+        ]
+
+    @staticmethod
+    def create_from_editor(
+        user_performing_action: DATestUser,
+        *,
+        name: str,
+        description: str,
+        instructions_markdown: str,
+        upload_bytes: bytes | None = None,
+        upload_filename: str = "supporting-file.txt",
+        auto_enable: bool = True,
+    ) -> SkillResponse:
+        create_request = SkillCreateRequest(
+            name=name,
+            description=description,
+            instructions_markdown=instructions_markdown,
+        )
+        headers = dict(user_performing_action.headers)
+        headers.pop("Content-Type", None)
+        form_fields = create_request.model_dump(mode="json")
+        files: dict[str, tuple[str | None, object, str | None]] = {
+            field: (None, value, None) for field, value in form_fields.items()
+        }
+        files["auto_enable"] = (None, str(auto_enable).lower(), None)
+        if upload_bytes is not None:
+            files["upload"] = (
+                upload_filename,
+                io.BytesIO(upload_bytes),
+                "application/octet-stream",
+            )
+        response = client.post(
+            f"{API_SERVER_URL}/plugins/editor",
+            files=files,
+            headers=headers,
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillResponse)
+
+    @staticmethod
     def create_custom(
         user_performing_action: DATestUser,
         *,
-        slug: str | None = None,
         name: str | None = None,
         description: str | None = None,
         is_public: bool = False,
         group_ids: list[int] | None = None,
         bundle_bytes: bytes | None = None,
         filename: str | None = None,
+        auto_enable: bool = True,
     ) -> SkillResponse:
-        slug = slug or f"test-skill-{uuid4().hex[:8]}"
+        name = name or f"test-skill-{uuid4().hex[:8]}"
         if bundle_bytes is None:
-            bundle_bytes = build_minimal_bundle(
-                slug, name=name, description=description
-            )
+            bundle_bytes = build_minimal_bundle(name, description=description)
 
         headers = dict(user_performing_action.headers)
         headers.pop("Content-Type", None)
 
         response = client.post(
-            f"{API_SERVER_URL}/skills/custom",
+            f"{API_SERVER_URL}/plugins/skill-bundle",
             files={
+                "auto_enable": (None, str(auto_enable).lower(), None),
                 "bundle": (
-                    filename or f"{slug}.zip",
+                    filename or f"{name}.zip",
                     io.BytesIO(bundle_bytes),
                     "application/zip",
-                )
+                ),
             },
             headers=headers,
         )
@@ -103,7 +310,7 @@ class SkillManager:
                 ],
             )
             share_response = client.patch(
-                f"{API_SERVER_URL}/skills/custom/{skill.id}/share",
+                f"{API_SERVER_URL}/plugins/{skill.id}/share",
                 json=share_req.model_dump(mode="json", exclude_unset=True),
                 headers=user_performing_action.headers,
             )
@@ -119,7 +326,7 @@ class SkillManager:
         patch_req: SkillPatchRequest,
     ) -> SkillResponse:
         response = client.patch(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}",
+            f"{API_SERVER_URL}/plugins/{skill.id}",
             json=patch_req.model_dump(
                 mode="json",
                 exclude_unset=True,
@@ -139,10 +346,10 @@ class SkillManager:
         headers.pop("Content-Type", None)
 
         response = client.put(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}/bundle",
+            f"{API_SERVER_URL}/plugins/{skill.id}/bundle",
             files={
                 "bundle": (
-                    f"{skill.slug}.zip",
+                    f"{skill.name}.zip",
                     io.BytesIO(bundle_bytes),
                     "application/zip",
                 )
@@ -151,6 +358,44 @@ class SkillManager:
         )
         response.raise_for_status()
         return _response_model(response, SkillResponse)
+
+    @staticmethod
+    def upload_files(
+        skill: SkillResponse,
+        upload_bytes: bytes,
+        filename: str,
+        user_performing_action: DATestUser,
+    ) -> SkillEditableDetailResponse:
+        headers = dict(user_performing_action.headers)
+        headers.pop("Content-Type", None)
+
+        response = client.post(
+            f"{API_SERVER_URL}/plugins/{skill.id}/files",
+            files={
+                "upload": (
+                    filename,
+                    io.BytesIO(upload_bytes),
+                    "application/octet-stream",
+                )
+            },
+            headers=headers,
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillEditableDetailResponse)
+
+    @staticmethod
+    def remove_file(
+        skill: SkillResponse,
+        path: str,
+        user_performing_action: DATestUser,
+    ) -> SkillEditableDetailResponse:
+        response = client.delete(
+            f"{API_SERVER_URL}/plugins/{skill.id}/files",
+            params={"path": path},
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillEditableDetailResponse)
 
     @staticmethod
     def replace_group_shares(
@@ -168,7 +413,7 @@ class SkillManager:
             ],
         )
         response = client.patch(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}/share",
+            f"{API_SERVER_URL}/plugins/{skill.id}/share",
             json=share_req.model_dump(mode="json", exclude_none=True),
             headers=user_performing_action.headers,
         )
@@ -181,7 +426,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> None:
         response = client.delete(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}",
+            f"{API_SERVER_URL}/plugins/{skill.id}",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
@@ -191,7 +436,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> SkillsList:
         response = client.get(
-            f"{API_SERVER_URL}/skills",
+            f"{API_SERVER_URL}/plugins",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
@@ -202,11 +447,25 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> SkillsList:
         response = client.get(
-            f"{API_SERVER_URL}/skills",
+            f"{API_SERVER_URL}/plugins",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
         return _response_model(response, SkillsList)
+
+    @staticmethod
+    def set_enabled(
+        skill: SkillResponse,
+        user_performing_action: DATestUser,
+        enabled: bool,
+    ) -> SkillResponse:
+        response = client.put(
+            f"{API_SERVER_URL}/plugins/{skill.id}/enabled",
+            json={"enabled": enabled},
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        return _response_model(response, SkillResponse)
 
     @staticmethod
     def get_for_user(
@@ -214,7 +473,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> SkillResponse:
         response = client.get(
-            f"{API_SERVER_URL}/skills/{skill_id}",
+            f"{API_SERVER_URL}/plugins/{skill_id}",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
@@ -226,7 +485,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> SkillPreviewResponse:
         response = client.get(
-            f"{API_SERVER_URL}/skills/{skill_id}/preview",
+            f"{API_SERVER_URL}/plugins/{skill_id}/preview",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
@@ -238,7 +497,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> SkillEditableDetailResponse:
         response = client.get(
-            f"{API_SERVER_URL}/skills/custom/{skill_id}/edit",
+            f"{API_SERVER_URL}/plugins/{skill_id}/edit",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()
@@ -274,7 +533,7 @@ class SkillManager:
         share_req = SkillShareRequest.model_validate(share_fields)
 
         response = client.patch(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}/share",
+            f"{API_SERVER_URL}/plugins/{skill.id}/share",
             json=share_req.model_dump(mode="json", exclude_unset=True),
             headers=user_performing_action.headers,
         )
@@ -291,7 +550,7 @@ class SkillManager:
             new_owner_user_id=UUID(str(new_owner_user_id))
         )
         response = client.post(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}/transfer-ownership",
+            f"{API_SERVER_URL}/plugins/{skill.id}/transfer-ownership",
             json=transfer_req.model_dump(mode="json"),
             headers=user_performing_action.headers,
         )
@@ -302,29 +561,28 @@ class SkillManager:
     def create_personal(
         user_performing_action: DATestUser,
         *,
-        slug: str | None = None,
         name: str | None = None,
         description: str | None = None,
         bundle_bytes: bytes | None = None,
         filename: str | None = None,
+        auto_enable: bool = True,
     ) -> SkillResponse:
-        slug = slug or f"personal-skill-{uuid4().hex[:8]}"
+        name = name or f"personal-skill-{uuid4().hex[:8]}"
         if bundle_bytes is None:
-            bundle_bytes = build_minimal_bundle(
-                slug, name=name, description=description
-            )
+            bundle_bytes = build_minimal_bundle(name, description=description)
 
         headers = dict(user_performing_action.headers)
         headers.pop("Content-Type", None)
 
         response = client.post(
-            f"{API_SERVER_URL}/skills/custom",
+            f"{API_SERVER_URL}/plugins/skill-bundle",
             files={
+                "auto_enable": (None, str(auto_enable).lower(), None),
                 "bundle": (
-                    filename or f"{slug}.zip",
+                    filename or f"{name}.zip",
                     io.BytesIO(bundle_bytes),
                     "application/zip",
-                )
+                ),
             },
             headers=headers,
         )
@@ -341,10 +599,10 @@ class SkillManager:
         headers.pop("Content-Type", None)
 
         response = client.put(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}/bundle",
+            f"{API_SERVER_URL}/plugins/{skill.id}/bundle",
             files={
                 "bundle": (
-                    f"{skill.slug}.zip",
+                    f"{skill.name}.zip",
                     io.BytesIO(bundle_bytes),
                     "application/zip",
                 )
@@ -361,7 +619,7 @@ class SkillManager:
         patch_req: SkillPatchRequest,
     ) -> SkillResponse:
         response = client.patch(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}",
+            f"{API_SERVER_URL}/plugins/{skill.id}",
             json=patch_req.model_dump(
                 mode="json",
                 exclude_unset=True,
@@ -377,7 +635,7 @@ class SkillManager:
         user_performing_action: DATestUser,
     ) -> None:
         response = client.delete(
-            f"{API_SERVER_URL}/skills/custom/{skill.id}",
+            f"{API_SERVER_URL}/plugins/{skill.id}",
             headers=user_performing_action.headers,
         )
         response.raise_for_status()

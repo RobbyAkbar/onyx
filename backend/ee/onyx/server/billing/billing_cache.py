@@ -21,13 +21,12 @@ import json
 from typing import Any
 
 from pydantic import ValidationError
-from redis.exceptions import RedisError
 
 from ee.onyx.server.tenants.billing import fetch_billing_information
-from ee.onyx.server.tenants.models import BillingInformation
-from ee.onyx.server.tenants.models import SubscriptionStatusResponse
+from ee.onyx.server.tenants.models import BillingInformation, SubscriptionStatusResponse
+from onyx.cache.factory import get_shared_cache_backend
+from onyx.cache.interface import CACHE_TRANSIENT_ERRORS
 from onyx.configs.app_configs import BILLING_CACHE_TTL_SECONDS
-from onyx.redis.redis_pool import get_shared_redis_client
 from onyx.utils.logger import setup_logger
 from shared_configs.configs import MULTI_TENANT
 
@@ -95,12 +94,12 @@ def cached_fetch_billing_information(
             "cached_fetch_billing_information is cloud-only; gate callers on MULTI_TENANT"
         )
 
-    redis = get_shared_redis_client()
+    cache = get_shared_cache_backend()
     key = _cache_key(tenant_id)
 
     try:
-        raw = redis.get(key)
-    except RedisError as e:
+        raw = cache.get(key)
+    except CACHE_TRANSIENT_ERRORS as e:
         logger.warning(
             "billing cache read failed for tenant %s, falling through to CP: %s",
             tenant_id,
@@ -108,7 +107,7 @@ def cached_fetch_billing_information(
         )
         return fetch_billing_information(tenant_id)
 
-    if raw and isinstance(raw, (bytes, str)):
+    if raw:
         try:
             return _deserialize(raw)
         except (json.JSONDecodeError, ValueError, ValidationError) as e:
@@ -126,8 +125,8 @@ def cached_fetch_billing_information(
     info = fetch_billing_information(tenant_id)
 
     try:
-        redis.setex(key, BILLING_CACHE_TTL_SECONDS, _serialize(info))
-    except RedisError as e:
+        cache.set(key, _serialize(info), ex=BILLING_CACHE_TTL_SECONDS)
+    except CACHE_TRANSIENT_ERRORS as e:
         logger.warning("billing cache write failed for tenant %s: %s", tenant_id, e)
 
     return info
@@ -142,25 +141,33 @@ def cached_is_tenant_on_trial(tenant_id: str) -> bool:
         # No control-plane billing in single-tenant; trial limits don't apply.
         return False
 
-    info = cached_fetch_billing_information(tenant_id)
+    return billing_info_is_trial(cached_fetch_billing_information(tenant_id))
+
+
+def billing_info_is_trial(
+    info: BillingInformation | SubscriptionStatusResponse,
+) -> bool:
+    """Whether billing info is a trial. No subscription on record counts as a
+    trial (matches legacy behaviour in
+    ``ee.onyx.server.usage_limits.is_tenant_on_trial``)."""
     if isinstance(info, SubscriptionStatusResponse):
-        # No subscription on record — treat as trial (matches legacy behaviour
-        # in ``ee.onyx.server.usage_limits.is_tenant_on_trial``).
         return True
     return info.status in _TRIAL_STATUSES
 
 
-def invalidate_billing_cache(tenant_id: str) -> None:
-    """Drop the cached entry for one tenant. Safe to call even when no entry
-    exists. Used by call sites that just mutated the tenant's subscription
-    (e.g. admin panel → control plane) and want the next read to refresh.
+def invalidate_billing_cache(tenant_id: str) -> bool:
+    """Drop one tenant's cached entry so the next read refetches from the CP.
+    Safe when no entry exists. Returns False when the delete failed and the
+    stale entry may survive until its TTL, True otherwise (no-op included).
     """
     if not MULTI_TENANT:
-        return
+        return True
 
     try:
-        get_shared_redis_client().delete(_cache_key(tenant_id))
-    except RedisError as e:
+        get_shared_cache_backend().delete(_cache_key(tenant_id))
+        return True
+    except CACHE_TRANSIENT_ERRORS as e:
         logger.warning(
             "billing cache invalidate failed for tenant %s: %s", tenant_id, e
         )
+        return False

@@ -1,31 +1,31 @@
 "use client";
 
+import { useSearchParams } from "@opal/navigation";
 import useSWR, { useSWRConfig } from "swr";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { SWR_KEYS } from "@/lib/swr-keys";
 import {
+  DefaultAssistantConfiguration,
   AgentLabel,
   FullAgent,
   MinimalAgent,
   Agent,
   PaginatedAgentsResponse,
 } from "@/lib/agents/types";
-import {
-  UserSpecificAgentPreference,
-  UserSpecificAgentPreferences,
-} from "@/lib/types";
-import { errorHandlingFetcher } from "@/lib/fetcher";
+import { toast } from "@opal/layouts";
+import { errorHandlingFetcher, parseErrorDetail } from "@/lib/fetcher";
 import { buildApiPath } from "@/lib/urlBuilder";
 import { pinAgents } from "@/lib/agents/svc";
+import type { ChatSession } from "@/app/app/types";
 import { useUser } from "@/providers/UserProvider";
-import { useSearchParams } from "next/navigation";
+import type { UserResolution } from "@/providers/UserProvider";
 import { SEARCH_PARAM_NAMES } from "@/app/app/services/searchParams";
-import { ChatSession } from "@/app/app/interfaces";
 import { DEFAULT_AGENT_ID } from "@/lib/constants";
 import { useSettings } from "@/lib/settings/hooks";
-import { MCPServersResponse } from "@/lib/tools/interfaces";
 import useChatSessions from "@/hooks/useChatSessions";
-import { buildUpdateAgentPreferenceUrl } from "./utils";
+
+import { usePermissionAuthority } from "@/lib/permissions/hooks";
+import { Permission } from "@/lib/types";
 
 // ── Data fetching ─────────────────────────────────────────────────────────────
 
@@ -35,8 +35,8 @@ import { buildUpdateAgentPreferenceUrl } from "./utils";
  * redundant round-trips across the app.
  */
 export function useAgents() {
-  const { data, error, mutate } = useSWR<MinimalAgent[]>(
-    SWR_KEYS.personas,
+  const { data, error, isLoading, mutate } = useSWR<MinimalAgent[]>(
+    SWR_KEYS.agents,
     errorHandlingFetcher,
     {
       revalidateOnFocus: false,
@@ -47,7 +47,7 @@ export function useAgents() {
 
   return {
     agents: data ?? [],
-    isLoading: !error && !data,
+    isLoading,
     error,
     refresh: mutate,
   };
@@ -58,8 +58,8 @@ export function useAgents() {
  * which is useful when the agent ID isn't known yet.
  */
 export function useAgent(agentId: number | null) {
-  const { data, error, isLoading, mutate } = useSWR<FullAgent>(
-    agentId ? SWR_KEYS.persona(agentId) : null,
+  const { data, error, isLoading, mutate } = useSWR<FullAgent, Error>(
+    agentId ? SWR_KEYS.agent(agentId) : null,
     errorHandlingFetcher,
     {
       revalidateOnFocus: false,
@@ -108,13 +108,14 @@ export function useAdminAgents(
     Agent[] | PaginatedAgentsResponse
   >(url, errorHandlingFetcher);
 
-  const agents = usePagination
-    ? (data as PaginatedAgentsResponse)?.items || []
-    : (data as Agent[]) || [];
+  // The paginated route answers with a page, the other with a plain list.
+  const agents =
+    data === undefined ? [] : Array.isArray(data) ? data : data.items;
 
-  const totalItems = usePagination
-    ? (data as PaginatedAgentsResponse)?.total_items || 0
-    : agents.length;
+  const totalItems =
+    data !== undefined && !Array.isArray(data)
+      ? data.total_items
+      : agents.length;
 
   return { agents, totalItems, error, isLoading, refresh: mutate };
 }
@@ -122,12 +123,19 @@ export function useAdminAgents(
 // ── Pinned agents ─────────────────────────────────────────────────────────────
 
 /**
- * Manages the user's pinned agent list with optimistic local state.
- * When the user has no explicit pins, falls back to featured agents
- * (excluding the default agent at id=0).
+ * The agents pinned to the sidebar, and the writes that reorder or toggle them.
+ *
+ * A user with no pins has none — there is no featured-agent fallback here.
+ * Featured agents reach a new user by seeding their pins at account creation,
+ * server-side, so by the time this reads them they are ordinary pins.
+ *
+ * Writes apply locally before the server confirms. That optimistic copy lives
+ * per hook instance rather than in shared state, so between a toggle and the
+ * user refresh that follows it, two components calling this hook can briefly
+ * disagree about what is pinned.
  */
 export function usePinnedAgents() {
-  const { user, refreshUser } = useUser();
+  const { user, userResolution, refreshUser } = useUser();
   const { agents, isLoading: isLoadingAgents } = useAgents();
 
   const [localPinnedAgents, setLocalPinnedAgents] = useState<MinimalAgent[]>(
@@ -136,255 +144,234 @@ export function usePinnedAgents() {
 
   const serverPinnedAgents = useMemo(() => {
     if (agents.length === 0) return [];
-    const pinnedIds = user?.preferences.pinned_assistants;
-    if (pinnedIds === null || pinnedIds === undefined) {
-      return agents.filter((agent) => agent.is_featured && agent.id !== 0);
-    }
+    const pinnedIds = user?.preferences.pinned_assistants ?? [];
     return pinnedIds
       .map((id) => agents.find((agent) => agent.id === id))
       .filter((agent): agent is MinimalAgent => !!agent);
   }, [agents, user?.preferences.pinned_assistants]);
 
+  // The user state the local list was last copied under, set with the list
+  // itself so the two never disagree. Until a copy, the list can be empty
+  // although the user has pins.
+  const [pinsCopiedFrom, setPinsCopiedFrom] = useState<UserResolution | null>(
+    null
+  );
+  // Whose pins the list holds, so a user switch never writes another's list.
+  const [pinsCopiedFor, setPinsCopiedFor] = useState<string | null>(null);
+  // Writes still in flight. The shown list falls back to the saved pins only
+  // once the last one settles, so a failure never hides a write that later
+  // succeeds, and an earlier write's unsaved change never sticks.
+  const pendingWritesRef = useRef(0);
+  // The pins the server holds, as last copied or written.
+  const savedPinsRef = useRef<MinimalAgent[]>([]);
+  // Whose pins those are, so a write that settles after an account switch
+  // never becomes the new account's baseline.
+  const savedPinsForRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (agents.length > 0) {
       setLocalPinnedAgents(serverPinnedAgents);
+      setPinsCopiedFrom(userResolution);
+      setPinsCopiedFor(user?.id ?? null);
+      savedPinsRef.current = serverPinnedAgents;
+      savedPinsForRef.current = user?.id ?? null;
     }
-  }, [serverPinnedAgents, agents.length]);
+  }, [serverPinnedAgents, agents.length, userResolution, user?.id]);
+  const hasSyncedPins = pinsCopiedFrom !== null && pinsCopiedFrom !== "loading";
+
+  // Loading until the agents and the user's pins are both in the list.
+  const isLoading =
+    isLoadingAgents ||
+    userResolution === "loading" ||
+    (agents.length > 0 && !hasSyncedPins);
+  // A write sends the whole list, so it needs the saved pins in it: copied
+  // from a resolved user, not while /api/me is unavailable, and not in the
+  // render where it recovers before the copy lands.
+  const canWritePins =
+    !isLoading &&
+    userResolution === "resolved" &&
+    pinsCopiedFrom === "resolved" &&
+    user !== null &&
+    pinsCopiedFor === user.id;
+
+  // Sends a whole list and settles it: a success becomes the saved pins (for
+  // the account that sent it); after the last write in flight, the shown list
+  // is the saved pins.
+  const writePins = useCallback(
+    async (list: MinimalAgent[]) => {
+      setLocalPinnedAgents(list);
+      pendingWritesRef.current += 1;
+      const writer = savedPinsForRef.current;
+      try {
+        await pinAgents(list.map((a) => a.id));
+        if (savedPinsForRef.current === writer) savedPinsRef.current = list;
+        refreshUser();
+      } finally {
+        pendingWritesRef.current -= 1;
+        if (pendingWritesRef.current === 0)
+          setLocalPinnedAgents(savedPinsRef.current);
+      }
+    },
+    [refreshUser]
+  );
 
   const togglePinnedAgent = useCallback(
     async (agent: MinimalAgent, shouldPin: boolean) => {
+      // A write before the pins sync would send a partial list and drop pins.
+      // Pins here are mostly automatic (opening a chat), so a refused one is
+      // skipped quietly; the pin button is disabled meanwhile.
+      if (!canWritePins) return;
+      // Shown before the server agrees; `writePins` puts back the saved pins
+      // after a failure, or callers keep reading a pin that never happened.
       const newPinned = shouldPin
         ? [...localPinnedAgents, agent]
         : localPinnedAgents.filter((a) => a.id !== agent.id);
-      setLocalPinnedAgents(newPinned);
-      await pinAgents(newPinned.map((a) => a.id));
-      refreshUser();
+      await writePins(newPinned);
     },
-    [localPinnedAgents, refreshUser]
+    [canWritePins, localPinnedAgents, writePins]
   );
 
   const updatePinnedAgents = useCallback(
     async (newPinnedAgents: MinimalAgent[]) => {
-      setLocalPinnedAgents(newPinnedAgents);
-      await pinAgents(newPinnedAgents.map((a) => a.id));
-      refreshUser();
+      // A reorder is a user action, so its caller reports a refused write.
+      if (!canWritePins) throw new Error("Pins are not loaded yet");
+      await writePins(newPinnedAgents);
     },
-    [refreshUser]
+    [canWritePins, writePins]
   );
 
   return {
     pinnedAgents: localPinnedAgents,
     togglePinnedAgent,
     updatePinnedAgents,
-    isLoading: isLoadingAgents,
+    isLoading,
+    canWritePins,
   };
 }
 
-// ── Current agent (URL param or chat session) ─────────────────────────────────
-
 /**
- * Resolves the active agent from the URL search param, falling back to the
- * agent attached to the current chat session. Returns null when neither is
- * available or the agent list hasn't loaded yet.
+ * Pins the agent behind a chat, unless it is pinned already.
+ *
+ * Opening a chat is how its agent earns a place in the sidebar, so every way of
+ * opening one owes this — the sidebar's own rows and the folded projects
+ * popover both. It lives here so the two cannot drift.
+ *
+ * Three chats pin nothing: one whose agent is gone or invisible to this user,
+ * which is how a deleted or inaccessible agent degrades; one already pinned;
+ * and a plain chat, because the sidebar filters the Assistant out of the
+ * pinned list, so pinning it would write a row that is never drawn.
+ *
+ * A failed pin is reported and dropped. Opening the chat is what the user asked
+ * for and has already happened by now, so the pin does not block anything — but
+ * the sidebar will be missing an agent they expected, so they are told.
  */
-export function useCurrentAgent(): MinimalAgent | null {
+export function usePinChatAgent() {
   const { agents } = useAgents();
-  const searchParams = useSearchParams();
-  const agentIdRaw = searchParams?.get(SEARCH_PARAM_NAMES.PERSONA_ID);
-  const { currentChatSession } = useChatSessions();
+  const { pinnedAgents, togglePinnedAgent } = usePinnedAgents();
 
-  return useMemo(() => {
-    if (agents.length === 0) return null;
-    const agentId = agentIdRaw
-      ? parseInt(agentIdRaw)
-      : currentChatSession?.persona_id;
-    if (!agentId) return null;
-    return agents.find((a) => a.id === agentId) ?? null;
-  }, [agents, agentIdRaw, currentChatSession?.persona_id]);
+  return useCallback(
+    async (chatSession: ChatSession) => {
+      const agent = agents.find((a) => a.id === chatSession.persona_id);
+      if (!agent || agent.id === DEFAULT_AGENT_ID) return;
+      if (pinnedAgents.some((a) => a.id === agent.id)) return;
+
+      try {
+        await togglePinnedAgent(agent, true);
+      } catch {
+        toast.error("Failed to pin the chat's agent");
+      }
+    },
+    [agents, pinnedAgents, togglePinnedAgent]
+  );
 }
 
-// ── Agent controller (chat UI selection) ──────────────────────────────────────
+// ── Agent resolution ──────────────────────────────────────────────────────────
 
 /**
- * Manages agent selection state for the chat UI. `liveAgent` is the agent
- * that will actually be used for a new message, resolved by priority:
- * explicit user selection → URL param → first pinned → first available.
- * When `disable_default_assistant` is on, the built-in default (id=0) is
- * skipped in the fallback chain.
+ * The agent this chat is running on. There is no agent-less chat — every
+ * message is sent against one, and a plain chat is the Assistant, sent
+ * explicitly as `personaId: 0`. So this answers whenever any agent is
+ * available, and `undefined` means the list has not loaded or nothing is
+ * eligible, not "no agent".
+ *
+ * Resolution, first match wins:
+ *
+ * 1. the agent the location names — the open session's, or the URL's. These
+ *    are disjoint in practice: `AGENT_ID` is stripped from the URL the moment
+ *    a chat opens (`PARAMS_TO_SKIP` in `app/app/services/lib.tsx`). The session
+ *    wins anyway, for a hand-written URL carrying both — the messages already
+ *    on screen came from the session's agent, and the URL's would mislabel
+ *    them.
+ * 2. the Assistant, when eligible — the plain-chat default
+ * 3. the first pinned agent. A new user's pins are seeded from the featured
+ *    agents at account creation, which is what "Set featured agents to help new
+ *    users get started" means — by the time this runs they are ordinary pins.
+ *    A user who has unpinned everything has nothing here and falls to step 4.
+ * 4. anything eligible
+ *
+ * "Always Start with an Agent" (`disable_default_assistant`) is a constraint,
+ * not a preference: with it on the Assistant is never a valid answer, so it
+ * leaves the candidate set up front rather than being skipped at step 2. That
+ * is what stops a stale `?agentId=0`, or a session created before the setting
+ * was enabled, from routing back to it.
+ *
+ * An id that matches no eligible agent falls through, which is how a deleted,
+ * inaccessible, or disabled agent degrades.
+ *
+ * This is a derivation, not state, so it re-resolves on navigation rather than
+ * latching. Its inputs are shared — the URL, the open session, the SWR-backed
+ * agent list — with one exception: {@link usePinnedAgents} keeps an optimistic
+ * copy per hook instance, so during the moment after a pin toggle two callers
+ * can disagree on step 3. Steps 1 and 2 answer in every ordinary case.
  */
-export function useAgentController(
-  selectedChatSession: ChatSession | null | undefined,
-  onAgentSelect?: () => void
-) {
-  const searchParams = useSearchParams();
-  const { agents: availableAgents } = useAgents();
+export function useActiveAgent(): MinimalAgent | undefined {
+  const { agents } = useAgents();
   const { pinnedAgents } = usePinnedAgents();
   const settings = useSettings();
-  const disableDefaultAssistant = settings.disable_default_assistant ?? false;
-
-  const defaultAgentIdRaw = searchParams?.get(SEARCH_PARAM_NAMES.PERSONA_ID);
-  const defaultAgentId = defaultAgentIdRaw
-    ? parseInt(defaultAgentIdRaw)
-    : undefined;
-
-  const existingChatSessionAgentId = selectedChatSession?.persona_id;
-  const [selectedAgent, setSelectedAssistant] = useState<
-    MinimalAgent | undefined
-  >(undefined);
-
-  // The agents list loads asynchronously, so a useState initializer would
-  // always see an empty array. This effect runs the same logic once agents
-  // are available, and never again (agentsLoadedRef guard) so it doesn't
-  // override explicit user selections made via setSelectedAgentFromId.
-  const agentsLoadedRef = useRef(false);
-  useEffect(() => {
-    if (agentsLoadedRef.current || availableAgents.length === 0) return;
-    agentsLoadedRef.current = true;
-    setSelectedAssistant(
-      existingChatSessionAgentId !== undefined
-        ? availableAgents.find((a) => a.id === existingChatSessionAgentId)
-        : defaultAgentId !== undefined
-          ? availableAgents.find((a) => a.id === defaultAgentId)
-          : undefined
-    );
-  }, [availableAgents, existingChatSessionAgentId, defaultAgentId]);
-
-  const liveAgent: MinimalAgent | undefined = useMemo(() => {
-    if (selectedAgent) return selectedAgent;
-    if (disableDefaultAssistant) {
-      const nonDefaultPinned = pinnedAgents.filter((a) => a.id !== 0);
-      const nonDefaultAvailable = availableAgents.filter((a) => a.id !== 0);
-      return (
-        nonDefaultPinned[0] || nonDefaultAvailable[0] || availableAgents[0]
-      );
-    }
-    const unifiedAgent = availableAgents.find((a) => a.id === 0);
-    if (unifiedAgent) return unifiedAgent;
-    return pinnedAgents[0] || availableAgents[0];
-  }, [selectedAgent, pinnedAgents, availableAgents, disableDefaultAssistant]);
-
-  const setSelectedAgentFromId = useCallback(
-    (agentId: number | null | undefined) => {
-      let newAssistant =
-        agentId !== null
-          ? availableAgents.find((a) => a.id === agentId)
-          : undefined;
-      if (!newAssistant && defaultAgentId !== undefined) {
-        newAssistant = availableAgents.find((a) => a.id === defaultAgentId);
-      }
-      setSelectedAssistant(newAssistant);
-      onAgentSelect?.();
-    },
-    [availableAgents, defaultAgentId, onAgentSelect]
-  );
-
-  return { selectedAgent, setSelectedAgentFromId, liveAgent };
-}
-
-// ── Default agent detection ───────────────────────────────────────────────────
-
-/**
- * Returns true when the session is using the built-in default agent (id=0).
- * Accounts for the URL param, the existing session's agent, and the
- * `disable_default_assistant` setting which forces a non-default agent.
- */
-export function useIsDefaultAgent(
-  liveAgent: MinimalAgent | undefined,
-  existingChatSessionId: string | null,
-  selectedChatSession: ChatSession | undefined,
-  disableDefaultAssistant: boolean
-) {
   const searchParams = useSearchParams();
-  const urlAssistantId = searchParams?.get(SEARCH_PARAM_NAMES.PERSONA_ID);
+  const { currentChatSession } = useChatSessions();
+
+  const assistantDisabled = settings.disable_default_assistant ?? false;
+  const urlAgentIdRaw = searchParams?.get(SEARCH_PARAM_NAMES.AGENT_ID);
+  const sessionAgentId = currentChatSession?.persona_id;
 
   return useMemo(() => {
-    if (disableDefaultAssistant) return false;
-    if (
-      urlAssistantId !== null &&
-      urlAssistantId !== DEFAULT_AGENT_ID.toString()
-    )
-      return false;
-    if (
-      existingChatSessionId &&
-      selectedChatSession?.persona_id !== DEFAULT_AGENT_ID
-    )
-      return false;
-    if (liveAgent !== undefined && liveAgent.id !== DEFAULT_AGENT_ID)
-      return false;
-    return true;
-  }, [
-    disableDefaultAssistant,
-    urlAssistantId,
-    existingChatSessionId,
-    selectedChatSession?.persona_id,
-    liveAgent?.id,
-  ]);
+    // The constraint leaves the candidate set before anything is resolved, so
+    // no later step can reach the Assistant by another route.
+    const eligible = assistantDisabled
+      ? agents.filter((agent) => agent.id !== DEFAULT_AGENT_ID)
+      : agents;
+
+    const namedId =
+      sessionAgentId ?? (urlAgentIdRaw ? parseInt(urlAgentIdRaw) : undefined);
+    const named = eligible.find((agent) => agent.id === namedId);
+    if (named) return named;
+
+    const assistant = eligible.find((agent) => agent.id === DEFAULT_AGENT_ID);
+    if (assistant) return assistant;
+
+    const pinned = pinnedAgents.find((pinnedAgent) =>
+      eligible.some((agent) => agent.id === pinnedAgent.id)
+    );
+    return pinned ?? eligible[0];
+  }, [agents, assistantDisabled, pinnedAgents, sessionAgentId, urlAgentIdRaw]);
 }
 
-// ── Agent preferences ─────────────────────────────────────────────────────────
+// ── Agent Labels ──────────────────────────────────────────────────────────────
 
-/**
- * Fetches and updates per-user preferences for each agent (e.g. temperature
- * overrides, custom instructions). Applies an optimistic local update before
- * the server confirms to keep the UI responsive.
- */
-export function useAgentPreferences() {
-  const { data, mutate } = useSWR<UserSpecificAgentPreferences>(
-    SWR_KEYS.agentPreferences,
-    errorHandlingFetcher,
-    {
-      revalidateOnFocus: false,
-      revalidateIfStale: false,
-      dedupingInterval: 60000,
-    }
-  );
-
-  const setSpecificAgentPreferences = useCallback(
-    async (
-      agentId: number,
-      newAgentPreference: UserSpecificAgentPreference
-    ) => {
-      mutate({ ...data, [agentId]: newAgentPreference }, false);
-      try {
-        const response = await fetch(buildUpdateAgentPreferenceUrl(agentId), {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(newAgentPreference),
-        });
-        if (!response.ok) {
-          console.error(
-            `Failed to update agent preferences: ${response.status}`
-          );
-        }
-      } catch (error) {
-        console.error("Error updating agent preferences:", error);
-      }
-      mutate();
-    },
-    [data, mutate]
-  );
-
-  return {
-    agentPreferences: data ?? null,
-    setSpecificAgentPreferences,
-  };
-}
-
-// ── Labels ────────────────────────────────────────────────────────────────────
-
-export function useLabels() {
+export function useAgentLabels() {
   const { mutate } = useSWRConfig();
   const { data: labels, error } = useSWR<AgentLabel[]>(
-    SWR_KEYS.personaLabels,
+    SWR_KEYS.agentLabels,
     errorHandlingFetcher
   );
 
   const refreshLabels = async () => {
-    return mutate(SWR_KEYS.personaLabels);
+    return mutate(SWR_KEYS.agentLabels);
   };
 
   const createLabel = async (name: string): Promise<AgentLabel | null> => {
-    const response = await fetch(SWR_KEYS.personaLabels, {
+    const response = await fetch(SWR_KEYS.agentLabels, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
@@ -396,7 +383,7 @@ export function useLabels() {
 
     const newLabel: AgentLabel = await response.json();
     mutate(
-      SWR_KEYS.personaLabels,
+      SWR_KEYS.agentLabels,
       (currentLabels: AgentLabel[] | undefined) => [
         ...(currentLabels || []),
         newLabel,
@@ -407,7 +394,7 @@ export function useLabels() {
   };
 
   const updateLabel = async (id: number, name: string) => {
-    const response = await fetch(`/api/admin/persona/label/${id}`, {
+    const response = await fetch(SWR_KEYS.adminAgentLabel(id), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ label_name: name }),
@@ -415,7 +402,7 @@ export function useLabels() {
 
     if (response.ok) {
       mutate(
-        SWR_KEYS.personaLabels,
+        SWR_KEYS.agentLabels,
         labels?.map((label) => (label.id === id ? { ...label, name } : label)),
         false
       );
@@ -425,14 +412,14 @@ export function useLabels() {
   };
 
   const deleteLabel = async (id: number) => {
-    const response = await fetch(`/api/admin/persona/label/${id}`, {
+    const response = await fetch(SWR_KEYS.adminAgentLabel(id), {
       method: "DELETE",
       headers: { "Content-Type": "application/json" },
     });
 
     if (response.ok) {
       mutate(
-        SWR_KEYS.personaLabels,
+        SWR_KEYS.agentLabels,
         labels?.filter((label) => label.id !== id),
         false
       );
@@ -451,21 +438,93 @@ export function useLabels() {
   };
 }
 
-// ── MCP servers for agent editor ──────────────────────────────────────────────
+const DEFAULT_ASSISTANT_TOOLS_URL = "/api/admin/default-assistant/tools";
 
-/** Fetches the list of MCP servers for display in the agent editor's tool selector. */
-export function useMcpServersForAgentEditor() {
-  const {
-    data: mcpData,
-    error,
-    isLoading,
-    mutate: mutateMcpServers,
-  } = useSWR<MCPServersResponse>(SWR_KEYS.mcpServers, errorHandlingFetcher);
+type DefaultAssistantCache = ReturnType<typeof useSWRConfig>["cache"];
 
-  return {
-    mcpData: mcpData ?? null,
-    isLoading,
-    error,
-    mutateMcpServers,
+const defaultAssistantSaveTails = new WeakMap<
+  DefaultAssistantCache,
+  Promise<void>
+>();
+
+function enqueueDefaultAssistantSave(
+  cache: DefaultAssistantCache,
+  write: () => Promise<void>
+): Promise<void> {
+  const save = (defaultAssistantSaveTails.get(cache) ?? Promise.resolve()).then(
+    write
+  );
+  const tail = save.catch(() => undefined);
+  defaultAssistantSaveTails.set(cache, tail);
+  void tail.then(() => {
+    if (defaultAssistantSaveTails.get(cache) === tail)
+      defaultAssistantSaveTails.delete(cache);
+  });
+  return save;
+}
+
+export function useDefaultAssistantConfiguration() {
+  const { cache } = useSWRConfig();
+  const { isGlobalHolder } = usePermissionAuthority(
+    Permission.FULL_ADMIN_PANEL_ACCESS
+  );
+  const result = useSWR<DefaultAssistantConfiguration, Error>(
+    isGlobalHolder ? SWR_KEYS.defaultAssistantConfig : null,
+    errorHandlingFetcher
+  );
+  const [isSaving, setIsSaving] = useState(false);
+  const pendingSaves = useRef(0);
+  const isMounted = useRef(false);
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
+  const updateTools = async (toolIds: number[], enabled: boolean) => {
+    const loaded = result.data;
+    if (!isGlobalHolder || !loaded) return;
+    pendingSaves.current += 1;
+    setIsSaving(true);
+    const affected = new Set(toolIds);
+    const applySelection = (current: DefaultAssistantConfiguration) => {
+      const remaining = current.tool_ids.filter((id) => !affected.has(id));
+      return {
+        ...current,
+        tool_ids: enabled ? [...remaining, ...affected] : remaining,
+      };
+    };
+    const save = enqueueDefaultAssistantSave(cache, async () => {
+      await result.mutate(
+        async (current) => {
+          if (!current) return current;
+          // Send only the change: a full list from this cache would overwrite
+          // concurrent edits to the shared default assistant.
+          const response = await fetch(DEFAULT_ASSISTANT_TOOLS_URL, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tool_ids: toolIds, enabled }),
+          });
+          if (!response.ok)
+            throw new Error(
+              await parseErrorDetail(response, response.statusText)
+            );
+          const saved: DefaultAssistantConfiguration = await response.json();
+          return saved;
+        },
+        {
+          revalidate: false,
+          optimisticData: (current) => applySelection(current ?? loaded),
+          rollbackOnError: true,
+        }
+      );
+    });
+    try {
+      await save;
+    } finally {
+      pendingSaves.current -= 1;
+      if (isMounted.current) setIsSaving(pendingSaves.current > 0);
+    }
   };
+  return { ...result, isSaving, canEdit: isGlobalHolder, updateTools };
 }

@@ -9,14 +9,22 @@ import {
 } from "@tests/e2e/utils/chatActions";
 import {
   TOOL_IDS,
+  TOOL_NAMES,
+  toolOption,
   openActionManagement,
   waitForUnifiedGreeting,
 } from "@tests/e2e/utils/tools";
 import { OnyxApiClient } from "@tests/e2e/utils/onyxApiClient";
+import {
+  grantAddAgents,
+  deleteGrantGroups,
+} from "@tests/e2e/utils/grantPermissions";
+import { AppShellPage } from "@tests/e2e/pages/AppShellPage";
 
 // Tool-related test selectors now imported from shared utils
 
 test.describe("Default Agent Tests", () => {
+  const grantGroupIds: number[] = [];
   let imageGenConfigId: string | null = null;
 
   test.beforeAll(async ({ browser }) => {
@@ -42,6 +50,9 @@ test.describe("Default Agent Tests", () => {
   });
 
   test.afterAll(async ({ browser }) => {
+    await deleteGrantGroups(browser, grantGroupIds);
+    grantGroupIds.length = 0;
+
     // Cleanup the image generation config
     if (imageGenConfigId) {
       const adminContext = await browser.newContext({
@@ -58,10 +69,12 @@ test.describe("Default Agent Tests", () => {
     }
   });
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, browser }) => {
     // Clear cookies and log in as a random user
     await page.context().clearCookies();
-    await loginAsRandomUser(page);
+    const { email } = await loginAsRandomUser(page);
+    // several tests here create an agent through the UI, which EE gates
+    grantGroupIds.push(await grantAddAgents(browser, email));
 
     // Navigate to the chat page
     await page.goto("/app");
@@ -104,7 +117,7 @@ test.describe("Default Agent Tests", () => {
       expect(greetingElement).toBeTruthy();
 
       // Create a custom agent to test non-default behavior
-      await page.getByTestId("AppSidebar/more-agents").click();
+      await new AppShellPage(page).clickRailTab("agents");
       await page.getByLabel("AgentsPage/new-agent-button").click();
       await page
         .locator('input[name="name"]')
@@ -147,7 +160,7 @@ test.describe("Default Agent Tests", () => {
       page,
     }) => {
       // Create a custom agent
-      await page.getByTestId("AppSidebar/more-agents").click();
+      await new AppShellPage(page).clickRailTab("agents");
       await page.getByLabel("AgentsPage/new-agent-button").click();
       await page
         .locator('input[name="name"]')
@@ -193,7 +206,7 @@ test.describe("Default Agent Tests", () => {
 
     test("custom agents should display starter messages", async ({ page }) => {
       // Create a custom agent with starter messages
-      await page.getByTestId("AppSidebar/more-agents").click();
+      await new AppShellPage(page).clickRailTab("agents");
       await page.getByLabel("AgentsPage/new-agent-button").click();
       await page
         .locator('input[name="name"]')
@@ -238,7 +251,7 @@ test.describe("Default Agent Tests", () => {
       page,
     }) => {
       // Open agent selector
-      await page.getByTestId("AppSidebar/more-agents").click();
+      await new AppShellPage(page).clickRailTab("agents");
 
       // Wait for modal or assistant list to appear
       // The selector might be in a modal or dropdown.
@@ -269,7 +282,7 @@ test.describe("Default Agent Tests", () => {
       page,
     }) => {
       // Create a custom agent
-      await page.getByTestId("AppSidebar/more-agents").click();
+      await new AppShellPage(page).clickRailTab("agents");
       await page.getByLabel("AgentsPage/new-agent-button").click();
       await page
         .locator('input[name="name"]')
@@ -388,31 +401,13 @@ test.describe("Default Agent Tests", () => {
         }
       });
 
-      // Get current config
-      const currentConfigResp = await page.request.get(
-        "http://localhost:3000/api/admin/default-assistant/configuration"
-      );
-      const currentConfig = await currentConfigResp.json();
-
-      // Add Web Search and Image Generation tool IDs
       const toolIdsToEnable = [
-        ...(currentConfig.tool_ids || []),
         toolIdsByCodeId["WebSearchTool"],
         toolIdsByCodeId["ImageGenerationTool"],
       ].filter((id) => id !== undefined);
+      await apiClient.addToolsToDefaultAssistant(toolIdsToEnable);
 
-      // Deduplicate
-      const uniqueToolIds = Array.from(new Set(toolIdsToEnable));
-
-      // Update config via API
-      await page.request.patch(
-        "http://localhost:3000/api/admin/default-assistant",
-        {
-          data: { tool_ids: uniqueToolIds },
-        }
-      );
-
-      console.log(`[test] Enabled tools via API: ${uniqueToolIds}`);
+      console.log(`[test] Enabled tools via API: ${toolIdsToEnable}`);
 
       // Go back to chat
       await page.goto("/app");
@@ -421,10 +416,10 @@ test.describe("Default Agent Tests", () => {
       // Will NOT show the `internal-search` option since that will be excluded when there are no connectors connected.
       // (Since we removed pre-seeded docs, we will have NO connectors connected on a fresh install; therefore, `internal-search` will not be available.)
       await openActionManagement(page);
-      await expect(page.locator(TOOL_IDS.webSearchOption)).toBeVisible({
+      await expect(toolOption(page, TOOL_NAMES.webSearch)).toBeVisible({
         timeout: 10000,
       });
-      await expect(page.locator(TOOL_IDS.imageGenerationOption)).toBeVisible({
+      await expect(toolOption(page, TOOL_NAMES.imageGeneration)).toBeVisible({
         timeout: 10000,
       });
 
@@ -450,8 +445,9 @@ test.describe("Default Agent Tests", () => {
       });
 
       // Find the image-generation tool option
-      const imageGenerationToolOption = page.locator(
-        TOOL_IDS.imageGenerationOption
+      const imageGenerationToolOption = toolOption(
+        page,
+        TOOL_NAMES.imageGeneration
       );
       await expect(imageGenerationToolOption).toBeVisible();
 
@@ -495,22 +491,23 @@ test.describe("Default Agent Tests", () => {
       });
 
       // Find the internet image-generation tool option and its toggle
-      const imageGenerationToolOption = await page.$(
-        TOOL_IDS.imageGenerationOption
+      const imageGenerationToolOption = toolOption(
+        page,
+        TOOL_NAMES.imageGeneration
       );
-      expect(imageGenerationToolOption).toBeTruthy();
+      await expect(imageGenerationToolOption).toBeVisible();
 
-      const imageGenerationToggle = await imageGenerationToolOption?.$(
-        TOOL_IDS.toggleInput
-      );
+      const imageGenerationToggle = imageGenerationToolOption
+        .locator(TOOL_IDS.toggleInput)
+        .first();
 
       let toggledState = false;
-      if (imageGenerationToggle) {
+      if ((await imageGenerationToggle.count()) > 0) {
         await imageGenerationToggle.click();
         toggledState = await imageGenerationToggle.isChecked();
       } else {
         // Click the option itself if no toggle found
-        await imageGenerationToolOption?.click();
+        await imageGenerationToolOption.click();
         // Assume toggled if clicked
         toggledState = true;
       }
@@ -526,13 +523,14 @@ test.describe("Default Agent Tests", () => {
       });
 
       // Check if state persisted
-      const imageGenerationToolOptionAfterReload = await page.$(
-        TOOL_IDS.imageGenerationOption
-      );
-      const imageGenerationToggleAfterReload =
-        await imageGenerationToolOptionAfterReload?.$(TOOL_IDS.toggleInput);
+      const imageGenerationToggleAfterReload = toolOption(
+        page,
+        TOOL_NAMES.imageGeneration
+      )
+        .locator(TOOL_IDS.toggleInput)
+        .first();
 
-      if (imageGenerationToggleAfterReload) {
+      if ((await imageGenerationToggleAfterReload.count()) > 0) {
         const stateAfterReload =
           await imageGenerationToggleAfterReload.isChecked();
         expect(stateAfterReload).toBe(toggledState);

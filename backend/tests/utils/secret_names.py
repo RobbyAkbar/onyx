@@ -21,13 +21,16 @@ class TestSecret(StrEnum):
     __test__ = False
 
     OPENAI_API_KEY = "OPENAI_API_KEY"
+    ANTHROPIC_API_KEY = "anthropic-api-key"
     COHERE_API_KEY = "COHERE_API_KEY"
     AZURE_API_KEY = "AZURE_API_KEY"
     AZURE_API_URL = "AZURE_API_URL"
     LITELLM_API_KEY = "LITELLM_API_KEY"
     LITELLM_API_URL = "LITELLM_API_URL"
     OLLAMA_API_KEY = "OLLAMA_API_KEY"
+    VERCEL_AI_GATEWAY_API_KEY = "VERCEL_AI_GATEWAY_API_KEY"
     BEDROCK_API_KEY = "bedrock-api-key"
+    VERTEX_AI_SERVICE_ACCOUNT_JSON = "nightly-llm-vertex-ai-custom-config-json"
     ONYX_DEV_LICENSE = "onyx-dev-license"
 
     # Connector test secrets. Member names match the CI env var; values match
@@ -80,12 +83,30 @@ class TestSecret(StrEnum):
     TEAMS_APPLICATION_ID = "teams-application-id"
     TEAMS_DIRECTORY_ID = "teams-directory-id"
     TEAMS_SECRET = "teams-secret"
+    ADLS_ACCOUNT_KEY = "adls-account-key"
     BITBUCKET_WORKSPACE = "bitbucket-workspace"
     BITBUCKET_API_TOKEN = "bitbucket-api-token"
     FIREFLIES_API_KEY = "fireflies-api-key"
+    ZOOM_ACCOUNT_ID = "zoom-account-id"
+    ZOOM_CLIENT_ID = "zoom-client-id"
+    ZOOM_CLIENT_SECRET = "zoom-client-secret"
+    ZOOM_TEST_MEETING_ID = "zoom-test-meeting-id"
+    ZOOM_TEST_WEBINAR_ID = "zoom-test-webinar-id"
+    ZOOM_TEST_HOST_EMAIL = "zoom-test-host-email"
+    ZOOM_TEST_GROUP_ID = "zoom-test-group-id"
     CANVAS_ADMIN_ACCESS_TOKEN = "canvas-admin-access-token"
     CANVAS_TEACHER_ACCESS_TOKEN = "canvas-teacher-access-token"
     CANVAS_STUDENT_ACCESS_TOKEN = "canvas-student-access-token"
+    BOX_CLIENT_ID = "box-client-id"
+    BOX_CLIENT_SECRET = "box-client-secret"
+    BOX_ENTERPRISE_ID = "box-enterprise-id"
+    BOX_USER_EMAIL = "box-user-email"
+    BOX_COLLABORATOR_EMAIL = "box-collaborator-email"
+    LINEAR_API_KEY = "linear-api-key"
+    EGNYTE_CLIENT_ID = "egnyte-client-id"
+    EGNYTE_CLIENT_SECRET = "egnyte-client-secret"
+    EGNYTE_TEST_USERNAME = "egnyte-test-username"
+    EGNYTE_TEST_PASSWORD = "egnyte-test-password"
 
     @classmethod
     def aws_prefix(cls) -> str:

@@ -1,30 +1,36 @@
-import {
-  Filters,
-  DocumentInfoPacket,
-  StreamStopInfo,
-} from "@/lib/search/interfaces";
+import { DocumentInfoPacket, StreamStopInfo } from "@/lib/search/types";
+import type { ChatToolOptions } from "@/lib/tools/types";
+import { mutate } from "swr";
 import { handleSSEStream } from "@/lib/search/streamingUtils";
-import { FeedbackType } from "@/app/app/interfaces";
+import { SWR_KEYS } from "@/lib/swr-keys";
+import type { ComposedMention, PendingChatMessage } from "@/lib/chat/types";
+import { requestMentions } from "@/lib/chat/mentions";
+import { ReasoningEffortOverride } from "@/lib/languageModels/types";
+import { FeedbackType } from "@/app/app/types";
 import {
   BackendMessage,
+  ChatSessionNameInfo,
   DocumentsResponse,
   FileDescriptor,
   FileChatDisplay,
   Message,
   MessageResponseIDInfo,
   MultiModelMessageResponseIDInfo,
+  RateLimitDetails,
+  RATE_LIMITED_ERROR_CODE,
+  APPROVAL_PENDING_ERROR_CODE,
   ResearchType,
   RetrievalType,
   StreamingError,
   ToolCallMetadata,
   UserKnowledgeFilePacket,
-} from "../interfaces";
-import { MinimalAgent } from "@/lib/agents/types";
-import { ReadonlyURLSearchParams } from "next/navigation";
-import { SEARCH_PARAM_NAMES } from "./searchParams";
-import { WEB_SEARCH_TOOL_ID } from "@/app/app/components/tools/constants";
-import { SEARCH_TOOL_ID } from "@/app/app/components/tools/constants";
-import { Packet } from "./streamingModels";
+} from "@/app/app/types";
+import { ONE_SHOT_SEARCH_PARAMS, SEARCH_PARAM_NAMES } from "./searchParams";
+import { forgetChatPlaces } from "@/lib/sidebar/windowPlaces";
+import { Packet, StreamCursor } from "@/app/app/services/streamingModels";
+import { FetchError, type ErrorResponseBody } from "@/lib/fetcher";
+import { isSessionEndedResponse } from "@/lib/auth/utils";
+import { revalidateCurrentUser } from "@/lib/users/svc";
 
 export async function updateLlmOverrideForChatSession(
   chatSessionId: string,
@@ -60,10 +66,35 @@ export async function updateTemperatureOverrideForChatSession(
   return response;
 }
 
+export async function updateReasoningEffortForChatSession(
+  chatSessionId: string,
+  newReasoningEffort: ReasoningEffortOverride | null
+) {
+  const response = await fetch("/api/chat/update-chat-session-reasoning", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      chat_session_id: chatSessionId,
+      reasoning_effort_override: newReasoningEffort,
+    }),
+  });
+  return response;
+}
+
+// Mirrors backend `CreateChatSessionID`. Older servers omit `incognito`.
+interface CreateChatSessionResponse {
+  chat_session_id: string;
+  incognito?: boolean;
+}
+
 export async function createChatSession(
   personaId: number,
   description: string | null,
-  projectId: number | null
+  projectId: number | null,
+  incognito: boolean = false,
+  incognitoSessionId: string | null = null
 ): Promise<string> {
   const createChatSessionResponse = await fetch(
     "/api/chat/create-chat-session",
@@ -76,17 +107,42 @@ export async function createChatSession(
         persona_id: personaId,
         description,
         project_id: projectId,
+        incognito,
+        incognito_session_id: incognitoSessionId,
       }),
     }
   );
   if (!createChatSessionResponse.ok) {
+    const errorBody: ErrorResponseBody = await createChatSessionResponse
+      .json()
+      .catch(() => ({}));
+    if (isSessionEndedResponse(createChatSessionResponse.status, errorBody)) {
+      void revalidateCurrentUser();
+    }
     console.error(
       `Failed to create chat session - ${createChatSessionResponse.status}`
     );
     throw Error("Failed to create chat session");
   }
-  const chatSessionResponseJson = await createChatSessionResponse.json();
+  const chatSessionResponseJson: CreateChatSessionResponse =
+    await createChatSessionResponse.json();
+  // A server that omits the echo (e.g. an old pod mid-deploy) did not pin the
+  // mode, so proceeding would silently persist a believed-incognito chat.
+  if (incognito && chatSessionResponseJson.incognito !== true) {
+    throw Error("Server did not honor the incognito request");
+  }
   return chatSessionResponseJson.chat_session_id;
+}
+
+export async function endIncognitoSession(sessionId: string): Promise<boolean> {
+  // The server finds the session's uploads itself, so nothing to send.
+  const response = await fetch(`/api/chat/end-incognito-session/${sessionId}`, {
+    method: "POST",
+  });
+  if (!response.ok) {
+    console.error(`Failed to end incognito session - ${response.status}`);
+  }
+  return response.ok;
 }
 
 export type PacketType =
@@ -98,6 +154,7 @@ export type PacketType =
   | StreamingError
   | MessageResponseIDInfo
   | MultiModelMessageResponseIDInfo
+  | ChatSessionNameInfo
   | StreamStopInfo
   | UserKnowledgeFilePacket
   | Packet;
@@ -116,22 +173,25 @@ export interface LLMOverride {
   model_version: string;
   temperature?: number;
   display_name?: string;
+  model_configuration_id?: number | null;
 }
 
 export interface SendMessageParams {
   message: string;
   fileDescriptors?: FileDescriptor[];
+  // What the user tagged in the message with `@`, one per tile.
+  mentions?: ComposedMention[];
   parentMessageId: number | null;
   chatSessionId: string;
-  filters: Filters | null;
+  // The tools, plugins and search filters of this request. A preferred tool
+  // is a preference; invocation is not guaranteed.
+  toolOptions: ChatToolOptions;
   signal?: AbortSignal;
   deepResearch?: boolean;
-  enabledToolIds?: number[];
-  // Single forced tool ID (new API uses singular, not array)
-  forcedToolId?: number | null;
   // LLM override parameters
   modelProvider?: string;
   modelVersion?: string;
+  modelConfigurationId?: number | null;
   temperature?: number;
   // Multi-model: send multiple LLM overrides for parallel generation
   llmOverrides?: LLMOverride[];
@@ -142,18 +202,23 @@ export interface SendMessageParams {
   additionalContext?: string;
 }
 
+export class ChatSendRejectedError extends Error {}
+
+/** The chat waits for a tool approval or answers; the server saved nothing. */
+export class ApprovalPendingError extends ChatSendRejectedError {}
+
 export async function* sendMessage({
   message,
   fileDescriptors,
+  mentions,
   parentMessageId,
   chatSessionId,
-  filters,
+  toolOptions,
   signal,
   deepResearch,
-  enabledToolIds,
-  forcedToolId,
   modelProvider,
   modelVersion,
+  modelConfigurationId,
   temperature,
   llmOverrides,
   origin,
@@ -165,16 +230,16 @@ export async function* sendMessage({
     chat_session_id: chatSessionId,
     parent_message_id: parentMessageId,
     file_descriptors: fileDescriptors,
-    internal_search_filters: filters,
+    mentions: requestMentions(mentions ?? []),
+    tool_options: toolOptions,
     deep_research: deepResearch ?? false,
-    allowed_tool_ids: enabledToolIds,
-    forced_tool_id: forcedToolId ?? null,
     llm_override:
-      temperature || modelVersion
+      temperature || modelVersion || modelConfigurationId != null
         ? {
             temperature,
             model_provider: modelProvider,
             model_version: modelVersion,
+            model_configuration_id: modelConfigurationId ?? null,
           }
         : null,
     // Multi-model: list of LLM overrides for parallel generation
@@ -182,6 +247,12 @@ export async function* sendMessage({
     // Default to "unknown" for consistency with backend; callers should set explicitly
     origin: origin ?? "unknown",
     additional_context: additionalContext ?? null,
+    // The user's IANA time zone, for times the agent reads or schedules.
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    // The web chat shows responses that background agents start later.
+    accepts_follow_ups: true,
+    // The web chat updates the sidebar when the server names a new chat.
+    accepts_chat_session_name: true,
   };
 
   const body = JSON.stringify(payload);
@@ -196,11 +267,74 @@ export async function* sendMessage({
   });
 
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error(data.detail ?? `HTTP error! status: ${response.status}`);
+    const data: ErrorResponseBody & RateLimitDetails = await response
+      .json()
+      .catch(() => ({}));
+
+    // Surface the usage rate-limit (429) as a structured StreamingError packet
+    // so the chat UI can render the dedicated usage-limit banner. Throwing a
+    // bare Error here would flatten error_code/reset_at into an opaque string.
+    if (
+      response.status === 429 &&
+      data.error_code === RATE_LIMITED_ERROR_CODE
+    ) {
+      const rateLimitDetails: RateLimitDetails = {
+        scope: data.scope,
+        reset_at: data.reset_at,
+        retry_after_seconds: data.retry_after_seconds,
+        model: data.model,
+        limit_type: data.limit_type,
+        policy: data.policy,
+      };
+      const streamingError: StreamingError = {
+        error: data.detail ?? "You've reached your usage limit.",
+        stack_trace: "",
+        error_code: RATE_LIMITED_ERROR_CODE,
+        // Regenerate would just re-trip the limit, so this is not retryable.
+        is_retryable: false,
+        details: rateLimitDetails,
+      };
+      yield streamingError;
+      return;
+    }
+
+    if (isSessionEndedResponse(response.status, data)) {
+      void revalidateCurrentUser();
+    }
+
+    const message = data.detail ?? `HTTP error! status: ${response.status}`;
+    if (data.error_code === APPROVAL_PENDING_ERROR_CODE) {
+      throw new ApprovalPendingError(message);
+    }
+    if (response.status < 500 && response.status !== 408) {
+      throw new ChatSendRejectedError(message);
+    }
+    throw new Error(message);
   }
 
-  yield* withoutHeartbeats(handleSSEStream<PacketType>(response, signal));
+  yield* withoutHeartbeats(
+    readChatStream<PacketType>(chatSessionId, response, signal)
+  );
+}
+
+// Both readers of a turn pass through here, so either one removes the pending
+// input a turn accepts.
+async function* readChatStream<T extends PacketType | StreamCursor>(
+  chatSessionId: string,
+  response: Response,
+  signal?: AbortSignal
+): AsyncGenerator<T, void, unknown> {
+  for await (const packet of handleSSEStream<T>(response, signal)) {
+    if ("obj" in packet && packet.obj.type === "user_message") {
+      const { id } = packet.obj;
+      void mutate<PendingChatMessage[]>(
+        SWR_KEYS.pendingChatMessages(chatSessionId),
+        (current) => current?.filter((message) => message.id !== id),
+        { revalidate: false }
+      );
+    }
+    yield packet;
+  }
 }
 
 // Drops keepalive heartbeats so stream consumers only ever see run state.
@@ -215,26 +349,32 @@ async function* withoutHeartbeats(
   }
 }
 
-// Replays an in-flight run's buffered stream from `cursor`, then tails it live.
-// 404 means there is nothing to resume — callers fall back to the persisted
-// session state. Heartbeats pass through: the consumer uses them as liveness
-// ticks to re-check session focus during quiet phases.
+// Cursors apply only to the named stream and its retained packet prefix.
 export async function* resumeStream(
   chatSessionId: string,
+  streamId: number,
   cursor: number,
   signal?: AbortSignal
-): AsyncGenerator<PacketType, void, unknown> {
+): AsyncGenerator<PacketType | StreamCursor, void, unknown> {
   const response = await fetch(
-    `/api/chat/chat-session/${chatSessionId}/resume-stream?cursor=${cursor}`,
+    `/api/chat/chat-session/${chatSessionId}/resume-stream?stream_id=${streamId}&cursor=${cursor}`,
     { signal }
   );
 
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
-    throw new Error(data.detail ?? `HTTP error! status: ${response.status}`);
+    const data: ErrorResponseBody = await response.json().catch(() => ({}));
+    throw new FetchError(
+      data.detail ?? `HTTP error! status: ${response.status}`,
+      response.status,
+      data
+    );
   }
 
-  yield* handleSSEStream<PacketType>(response, signal);
+  yield* readChatStream<PacketType | StreamCursor>(
+    chatSessionId,
+    response,
+    signal
+  );
 }
 
 export async function setPreferredResponse(
@@ -312,9 +452,12 @@ export async function removeChatFeedback(messageId: number) {
   return response;
 }
 
+/** A `null` name asks the server to generate one; `regenerate` replaces a
+ * saved name too. */
 export async function renameChatSession(
   chatSessionId: string,
-  newName: string
+  newName: string | null,
+  regenerate = false
 ) {
   const response = await fetch(`/api/chat/rename-chat-session`, {
     method: "PUT",
@@ -324,19 +467,24 @@ export async function renameChatSession(
     body: JSON.stringify({
       chat_session_id: chatSessionId,
       name: newName,
+      regenerate,
     }),
   });
   return response;
 }
 
-export async function deleteChatSession(chatSessionId: string) {
+/** Throws when the server does not delete the session. */
+export async function deleteChatSession(chatSessionId: string): Promise<void> {
   const response = await fetch(
     `/api/chat/delete-chat-session/${chatSessionId}`,
     {
       method: "DELETE",
     }
   );
-  return response;
+  if (!response.ok) {
+    throw new Error(`Failed to delete chat session: ${response.status}`);
+  }
+  forgetChatPlaces(chatSessionId);
 }
 
 export async function deleteAllChatSessions() {
@@ -346,20 +494,8 @@ export async function deleteAllChatSessions() {
       "Content-Type": "application/json",
     },
   });
+  if (response.ok) forgetChatPlaces();
   return response;
-}
-
-export async function getAvailableContextTokens(
-  chatSessionId: string
-): Promise<number | null> {
-  const response = await fetch(
-    `/api/chat/available-context-tokens/${chatSessionId}`
-  );
-  if (!response.ok) {
-    return null;
-  }
-  const data = (await response.json()) as { available_tokens: number };
-  return data?.available_tokens ?? null;
 }
 
 export function processRawChatHistory(
@@ -394,27 +530,22 @@ export function processRawChatHistory(
       // all that matters is that the nodeId is unique for a given chat session
       nodeId: messageInfo.message_id,
       messageId: messageInfo.message_id,
+      responseStatus: messageInfo.response_status,
       message: messageInfo.message,
-      type: messageInfo.error
-        ? "error"
-        : (messageInfo.message_type as "user" | "assistant"),
+      errorMessage: messageInfo.error_info?.error ?? messageInfo.error,
+      errorCode: messageInfo.error_info?.error_code,
+      isRetryable: messageInfo.error_info?.is_retryable,
+      errorDetails: messageInfo.error_info?.details,
+      type:
+        messageInfo.error_info || messageInfo.error
+          ? "error"
+          : (messageInfo.message_type as Message["type"]),
       files: messageInfo.files,
+      mentions: messageInfo.mentions,
       alternateAgentID:
         messageInfo.alternate_assistant_id !== null
           ? Number(messageInfo.alternate_assistant_id)
           : null,
-      // only include these fields if this is an agent message so that
-      // this is identical to what is computed at streaming time
-      ...(messageInfo.message_type === "assistant"
-        ? {
-            retrievalType: retrievalType,
-            researchType: messageInfo.research_type as ResearchType | undefined,
-            query: messageInfo.rephrased_query,
-            documents: messageInfo?.context_docs || [],
-            citations: messageInfo?.citations || {},
-            processingDurationSeconds: messageInfo.processing_duration_seconds,
-          }
-        : {}),
       toolCall: messageInfo.tool_call,
       parentNodeId: messageInfo.parent_message,
       childrenNodeIds: [],
@@ -422,10 +553,25 @@ export function processRawChatHistory(
       overridden_model: messageInfo.overridden_model,
       packets: packetsForMessage || [],
       currentFeedback: messageInfo.current_feedback as FeedbackType | null,
+      timeSent: messageInfo.time_sent,
       // Multi-model answer generation
       preferredResponseId: messageInfo.preferred_response_id ?? null,
       modelDisplayName: messageInfo.model_display_name ?? null,
     };
+
+    // Only agent messages carry these fields, so that a reloaded message is
+    // identical to what is computed at streaming time.
+    if (messageInfo.message_type === "assistant") {
+      message.retrievalType = retrievalType;
+      message.researchType = messageInfo.research_type as
+        | ResearchType
+        | undefined;
+      message.query = messageInfo.rephrased_query;
+      message.documents = messageInfo?.context_docs || [];
+      message.citations = messageInfo?.citations || {};
+      message.processingDurationSeconds =
+        messageInfo.processing_duration_seconds;
+    }
 
     messages.set(messageInfo.message_id, message);
 
@@ -451,28 +597,18 @@ export function processRawChatHistory(
   return messages;
 }
 
-export function personaIncludesRetrieval(selectedPersona: MinimalAgent) {
-  return selectedPersona.tools.some(
-    (tool) =>
-      tool.in_code_tool_id &&
-      [SEARCH_TOOL_ID, WEB_SEARCH_TOOL_ID].includes(tool.in_code_tool_id)
-  );
-}
-
 const PARAMS_TO_SKIP = [
-  SEARCH_PARAM_NAMES.SUBMIT_ON_LOAD,
-  SEARCH_PARAM_NAMES.USER_PROMPT,
-  SEARCH_PARAM_NAMES.TITLE,
+  ...ONE_SHOT_SEARCH_PARAMS,
   // only use these if explicitly passed in
   SEARCH_PARAM_NAMES.CHAT_ID,
-  SEARCH_PARAM_NAMES.PERSONA_ID,
+  SEARCH_PARAM_NAMES.AGENT_ID,
   SEARCH_PARAM_NAMES.PROJECT_ID,
   // do not persist project context in the URL after navigation
   "projectid",
 ];
 
 export function buildChatUrl(
-  existingSearchParams: ReadonlyURLSearchParams | null,
+  existingSearchParams: URLSearchParams | null,
   chatSessionId: string | null,
   personaId: number | null,
   search?: boolean,
@@ -487,7 +623,7 @@ export function buildChatUrl(
     );
   }
   if (personaId !== null) {
-    finalSearchParams.push(`${SEARCH_PARAM_NAMES.PERSONA_ID}=${personaId}`);
+    finalSearchParams.push(`${SEARCH_PARAM_NAMES.AGENT_ID}=${personaId}`);
   }
 
   existingSearchParams?.forEach((value, key) => {
@@ -503,28 +639,8 @@ export function buildChatUrl(
   const finalSearchParamsString = finalSearchParams.join("&");
 
   if (finalSearchParamsString) {
-    return `/${search ? "search" : "chat"}?${finalSearchParamsString}`;
+    return `/${search ? "search" : "app"}?${finalSearchParamsString}`;
   }
 
-  return `/${search ? "search" : "chat"}`;
-}
-
-export async function uploadFilesForChat(
-  files: File[]
-): Promise<[FileDescriptor[], string | null]> {
-  const formData = new FormData();
-  files.forEach((file) => {
-    formData.append("files", file);
-  });
-
-  const response = await fetch("/api/chat/file", {
-    method: "POST",
-    body: formData,
-  });
-  if (!response.ok) {
-    return [[], `Failed to upload files - ${(await response.json()).detail}`];
-  }
-  const responseJson = await response.json();
-
-  return [responseJson.files as FileDescriptor[], null];
+  return `/${search ? "search" : "app"}`;
 }

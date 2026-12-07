@@ -1,7 +1,7 @@
 """User skill API tests (HTTP boundary).
 
-These tests live at the user-facing HTTP boundary for ``/skills`` and
-``/skills/{id}``. They verify visibility rules (public, private,
+These tests live at the user-facing HTTP boundary for ``/plugins`` and
+``/plugins/{id}``. They verify visibility rules (public, private,
 group shares, disabled), the id lookup contract, and the admin-only delete
 guard.
 
@@ -16,7 +16,6 @@ from uuid import uuid4
 
 import pytest
 
-from onyx.server.features.skill.models import SkillPatchRequest
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.skill import SkillManager
@@ -30,7 +29,7 @@ def test_get_skills_returns_builtins_plus_accessible_customs(
 ) -> None:
     """The user listing returns both built-ins and visible customs."""
     SkillManager.create_custom(
-        admin_user, slug=f"mixed-public-{uuid4().hex[:6]}", is_public=True
+        admin_user, name=f"mixed-public-{uuid4().hex[:6]}", is_public=True
     )
 
     user_skills = SkillManager.list_for_user(basic_user)
@@ -38,47 +37,45 @@ def test_get_skills_returns_builtins_plus_accessible_customs(
     # least one entry for an out-of-the-box install.
     assert len(user_skills.builtins) >= 1
     assert len(user_skills.customs) >= 1
+    native_builtin = user_skills.builtins[0]
+    assert native_builtin.enabled is True
+    assert native_builtin.can_toggle is False
+
+    response = client.put(
+        f"{API_SERVER_URL}/plugins/{native_builtin.id}/enabled",
+        json={"enabled": False},
+        headers=basic_user.headers,
+    )
+    assert response.status_code == 400
+    assert response.json()["error_code"] == "INVALID_INPUT"
 
 
-def test_user_does_not_see_disabled_skill(
+def test_newly_shared_skill_is_visible_but_disabled(
     admin_user: DATestUser,
     basic_user: DATestUser,
 ) -> None:
-    slug = f"disabled-{uuid4().hex[:6]}"
-    skill = SkillManager.create_custom(admin_user, slug=slug, is_public=True)
-    SkillManager.patch_custom(skill, admin_user, SkillPatchRequest(enabled=False))
-
+    name = f"disabled-{uuid4().hex[:6]}"
+    SkillManager.create_custom(admin_user, name=name, is_public=True)
     user_skills = SkillManager.list_for_user(basic_user)
-    custom_slugs = [skill.slug for skill in user_skills.customs]
-    assert slug not in custom_slugs
+    [shared_skill] = [skill for skill in user_skills.customs if skill.name == name]
+    assert shared_skill.enabled is False
+    assert shared_skill.can_toggle is True
 
 
 def test_user_does_not_see_private_skill_without_share(
     admin_user: DATestUser,
     basic_user: DATestUser,
 ) -> None:
-    slug = f"private-unshared-{uuid4().hex[:6]}"
-    SkillManager.create_custom(admin_user, slug=slug, is_public=False)
+    name = f"private-unshared-{uuid4().hex[:6]}"
+    SkillManager.create_custom(admin_user, name=name, is_public=False)
 
     user_skills = SkillManager.list_for_user(basic_user)
-    custom_slugs = [skill.slug for skill in user_skills.customs]
-    assert slug not in custom_slugs
-
-
-def test_user_sees_public_skill(
-    admin_user: DATestUser,
-    basic_user: DATestUser,
-) -> None:
-    slug = f"public-{uuid4().hex[:6]}"
-    SkillManager.create_custom(admin_user, slug=slug, is_public=True)
-
-    user_skills = SkillManager.list_for_user(basic_user)
-    custom_slugs = [skill.slug for skill in user_skills.customs]
-    assert slug in custom_slugs
+    custom_names = [skill.name for skill in user_skills.customs]
+    assert name not in custom_names
 
 
 @pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
     reason="User-group management requires EE features enabled.",
 )
 def test_user_sees_private_skill_with_group_share(
@@ -97,17 +94,18 @@ def test_user_sees_private_skill_with_group_share(
     )
     UserGroupManager.add_users(group, [basic_user.id], admin_user)
 
-    slug = f"private-shared-{uuid4().hex[:6]}"
+    name = f"private-shared-{uuid4().hex[:6]}"
     SkillManager.create_custom(
         admin_user,
-        slug=slug,
+        name=name,
         is_public=False,
         group_ids=[group.id],
     )
 
     user_skills = SkillManager.list_for_user(basic_user)
-    custom_slugs = [skill.slug for skill in user_skills.customs]
-    assert slug in custom_slugs
+    [shared_skill] = [skill for skill in user_skills.customs if skill.name == name]
+    assert shared_skill.enabled is False
+    assert shared_skill.can_toggle is True
 
 
 def test_get_skill_by_id_404_when_not_visible(
@@ -115,11 +113,11 @@ def test_get_skill_by_id_404_when_not_visible(
     basic_user: DATestUser,
 ) -> None:
     """Direct lookup by UUID obeys the same visibility filter as listing."""
-    slug = f"hidden-id-{uuid4().hex[:6]}"
-    skill = SkillManager.create_custom(admin_user, slug=slug, is_public=False)
+    name = f"hidden-id-{uuid4().hex[:6]}"
+    skill = SkillManager.create_custom(admin_user, name=name, is_public=False)
 
     response = client.get(
-        f"{API_SERVER_URL}/skills/{skill.id}",
+        f"{API_SERVER_URL}/plugins/{skill.id}",
         headers=basic_user.headers,
     )
     assert response.status_code == 404
@@ -130,9 +128,9 @@ def test_non_owner_cannot_delete_skill(
     basic_user: DATestUser,
 ) -> None:
     """Users without edit permissions cannot delete another user's skill."""
-    skill = SkillManager.create_custom(admin_user, slug=f"no-del-{uuid4().hex[:6]}")
+    skill = SkillManager.create_custom(admin_user, name=f"no-del-{uuid4().hex[:6]}")
     response = client.delete(
-        f"{API_SERVER_URL}/skills/custom/{skill.id}",
+        f"{API_SERVER_URL}/plugins/{skill.id}",
         headers=basic_user.headers,
     )
     assert response.status_code == 404
@@ -141,7 +139,7 @@ def test_non_owner_cannot_delete_skill(
 # ---------------------------------------------------------------------------
 # Notes on coverage shifted to ``test_skills_admin.py``
 # ---------------------------------------------------------------------------
-# - Create behavior is covered by the single user-facing ``POST /skills/custom``
+# - Create behavior is covered by the single user-facing ``POST /plugins/skill-bundle``
 #   path in ``test_skills_personal.py`` and ``test_skills_admin.py``.
 # - Disabled skill admin-side behaviour is covered by the admin patch and
 #   unified list flow in ``test_skills_admin.py``.

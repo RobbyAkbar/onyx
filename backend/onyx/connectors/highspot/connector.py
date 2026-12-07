@@ -1,34 +1,35 @@
 import os
 from datetime import datetime
-from datetime import timezone
 from io import BytesIO
-from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
 
 from onyx.configs.app_configs import INDEX_BATCH_SIZE
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.highspot.client import HighspotClient
-from onyx.connectors.highspot.client import HighspotClientError
+from onyx.connectors.highspot.client import HighspotClient, HighspotClientError
 from onyx.connectors.highspot.utils import scrape_url_content
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import GenerateSlimDocumentOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.interfaces import SlimConnectorWithPermSync
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import SlimDocument
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    GenerateSlimDocumentOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+    SlimConnectorWithPermSync,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    SlimDocument,
+    TextSection,
+)
 from onyx.file_processing.extract_file_text import extract_file_text
-from onyx.file_processing.file_types import OnyxFileExtensions
+from onyx.file_processing.file_types import is_indexable_file_type
 from onyx.indexing.indexing_heartbeat import IndexingHeartbeatInterface
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
+from onyx.utils.url import SSRFException
 
 logger = setup_logger()
 _SLIM_BATCH_SIZE = 1000
@@ -39,12 +40,10 @@ def _parse_highspot_timestamp(value: Any) -> datetime | None:
     if not value or not isinstance(value, str):
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
     except (ValueError, TypeError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return datetime_to_utc(parsed)
 
 
 class HighspotSpot(BaseModel):
@@ -201,7 +200,7 @@ class HighspotConnector(LoadConnector, PollConnector, SlimConnectorWithPermSync)
                                         # Convert to datetime for comparison
                                         try:
                                             updated_time = datetime.fromisoformat(
-                                                updated_at.replace("Z", "+00:00")
+                                                updated_at
                                             )
                                             if (
                                                 start
@@ -276,6 +275,8 @@ class HighspotConnector(LoadConnector, PollConnector, SlimConnectorWithPermSync)
                                 logger.error(
                                     "Error retrieving item %s: %s", item_id, str(e)
                                 )
+                            except SSRFException:
+                                raise
                             except Exception as e:
                                 item_id = (
                                     "ID"
@@ -339,11 +340,11 @@ class HighspotConnector(LoadConnector, PollConnector, SlimConnectorWithPermSync)
                 if not url:
                     return default_content
                 content = scrape_url_content(url, True)
-                return content if content else default_content
+                return content or default_content
 
             elif (
                 is_valid_format
-                and file_extension in OnyxFileExtensions.TEXT_AND_DOCUMENT_EXTENSIONS
+                and is_indexable_file_type(content_name, None, allow_images=False)
                 and can_download
             ):
                 content_response = self.client.get_item_content(item_id)
@@ -352,7 +353,7 @@ class HighspotConnector(LoadConnector, PollConnector, SlimConnectorWithPermSync)
                     text_content = extract_file_text(
                         BytesIO(content_response), content_name, False
                     )
-                    return text_content if text_content else default_content
+                    return text_content or default_content
                 return default_content
 
             else:
@@ -371,7 +372,8 @@ class HighspotConnector(LoadConnector, PollConnector, SlimConnectorWithPermSync)
             error_context = f"item {item_id}" if item_id else "(item id not found)"
             logger.error("Value error for %s: %s", error_context, str(e))
             return default_content
-
+        except SSRFException:
+            raise
         except Exception as e:
             error_context = f"item {item_id}" if item_id else "(item id not found)"
             logger.error(

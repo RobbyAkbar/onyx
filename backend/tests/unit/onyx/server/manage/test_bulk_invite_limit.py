@@ -1,21 +1,17 @@
 """Test bulk invite limit for free trial tenants."""
 
-import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.server.manage.models import EmailInviteStatus
-from onyx.server.manage.models import UserByEmail
-from onyx.server.manage.users import bulk_invite_users
-from onyx.server.manage.users import remove_invited_user
+from onyx.server.manage.models import EmailInviteStatus, UserByEmail
+from onyx.server.manage.users import bulk_invite_users, remove_invited_user
+from tests.utils.audit import audit_events
 
 
 def _make_shared_session_mock(next_total: int) -> MagicMock:
@@ -67,7 +63,7 @@ def test_trial_tenant_cannot_exceed_invite_limit(*_mocks: None) -> None:
     new_callable=lambda: _make_shared_session_mock(next_total=3),
 )
 @patch("onyx.server.manage.users.enforce_invite_rate_limit")
-@patch("onyx.server.manage.users.get_redis_client")
+@patch("onyx.server.manage.users.get_cache_backend")
 @patch("onyx.server.manage.users.MULTI_TENANT", True)
 @patch("onyx.server.manage.users.DEV_MODE", True)
 @patch("onyx.server.manage.users.ENABLE_EMAIL_INVITES", False)
@@ -146,6 +142,7 @@ def _with_common_patches(fn: object) -> object:
     return fn
 
 
+@pytest.mark.usefixtures("enterprise_audit")
 @_with_common_patches
 @patch("onyx.server.manage.users.ENABLE_EMAIL_INVITES", False)
 def test_bulk_invite_emits_user_create(
@@ -162,11 +159,7 @@ def test_bulk_invite_emits_user_create(
     with caplog.at_level(logging.INFO, logger="onyx.audit"):
         bulk_invite_users(emails=["new@example.com"], current_user=admin)
 
-    events: list[dict[str, Any]] = [
-        json.loads(r.getMessage())
-        for r in caplog.records
-        if r.name.startswith("onyx.audit")
-    ]
+    events = audit_events(caplog)
     assert len(events) == 1
     assert events[0]["action"] == "user.create"
     assert events[0]["outcome"] == "success"
@@ -174,6 +167,7 @@ def test_bulk_invite_emits_user_create(
     assert events[0]["extra"]["invited_emails"] == ["new@example.com"]
 
 
+@pytest.mark.usefixtures("enterprise_audit")
 # Explicit patches (not _with_common_patches): this case needs
 # get_invited_users to report the email as already-invited, which the helper
 # hardcodes to [] and re-patching from inside the stack doesn't override.
@@ -198,8 +192,7 @@ def test_bulk_invite_reinvite_emits_nothing(
     with caplog.at_level(logging.INFO, logger="onyx.audit"):
         bulk_invite_users(emails=["known@example.com"], current_user=MagicMock())
 
-    events = [r for r in caplog.records if r.name.startswith("onyx.audit")]
-    assert events == []
+    assert audit_events(caplog) == []
 
 
 @_with_common_patches
@@ -279,7 +272,7 @@ def test_paid_tenant_bypasses_remove_invited_rate_limit(
 
 @patch("onyx.server.manage.users.enforce_remove_invited_rate_limit")
 @patch("onyx.server.manage.users.remove_user_from_invited_users", return_value=0)
-@patch("onyx.server.manage.users.get_redis_client")
+@patch("onyx.server.manage.users.get_cache_backend")
 @patch("onyx.server.manage.users.MULTI_TENANT", True)
 @patch("onyx.server.manage.users.DEV_MODE", True)
 @patch("onyx.server.manage.users.is_tenant_on_trial_fn", return_value=True)

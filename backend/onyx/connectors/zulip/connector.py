@@ -2,31 +2,32 @@ import os
 import tempfile
 import urllib.parse
 from collections.abc import Generator
-from datetime import datetime
-from datetime import timezone
-from typing import Any
-from typing import Dict
-from typing import List
-from typing import Tuple
-from typing import Union
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple, Union
 
 from zulip import Client
 
 from onyx.configs.app_configs import INDEX_BATCH_SIZE
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import TextSection
-from onyx.connectors.zulip.schemas import GetMessagesResponse
-from onyx.connectors.zulip.schemas import Message
-from onyx.connectors.zulip.utils import build_search_narrow
-from onyx.connectors.zulip.utils import call_api
-from onyx.connectors.zulip.utils import encode_zulip_narrow_operand
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
+from onyx.connectors.zulip.schemas import GetMessagesResponse, Message
+from onyx.connectors.zulip.utils import (
+    build_search_narrow,
+    call_api,
+    encode_zulip_narrow_operand,
+)
 from onyx.utils.logger import setup_logger
 
 # Potential improvements
@@ -34,6 +35,17 @@ from onyx.utils.logger import setup_logger
 # 2. Add end date support once https://github.com/zulip/zulip/issues/25436 is solved
 
 logger = setup_logger()
+
+
+class _GuardedZulipClient(Client):
+    """A Zulip client whose requests, the server-settings read during
+    construction included, are held to the connector SSRF policy."""
+
+    def ensure_session(self) -> None:
+        if self.session is not None:
+            return
+        super().ensure_session()
+        self.session = connector_http_session(self.session)
 
 
 class ZulipConnector(LoadConnector, PollConnector):
@@ -80,12 +92,15 @@ class ZulipConnector(LoadConnector, PollConnector):
         # The input field converts newlines to spaces in the provided
         # zuliprc file. This reverts them back to newlines.
         contents_spaces_to_newlines = contents.replace(" ", "\n")
-        # create a temporary zuliprc file
-        tempdir = tempfile.gettempdir()
-        config_file = os.path.join(tempdir, f"zuliprc-{self.realm_name}")
-        with open(config_file, "w") as f:
-            f.write(contents_spaces_to_newlines)
-        self.client = Client(config_file=config_file)
+        fd: int
+        config_file: str
+        fd, config_file = tempfile.mkstemp(prefix="zuliprc-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(contents_spaces_to_newlines)
+            self.client = _GuardedZulipClient(config_file=config_file)
+        finally:
+            os.unlink(config_file)
         return None
 
     def _message_to_narrow_link(self, m: Message) -> str:

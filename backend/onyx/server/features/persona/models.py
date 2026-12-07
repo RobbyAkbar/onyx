@@ -1,20 +1,27 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field, field_validator
 
 from onyx.configs.constants import DocumentSource
-from onyx.db.enums import HierarchyNodeType
-from onyx.db.enums import PersonaAccessLevel
-from onyx.db.enums import PersonaSharePermission
-from onyx.db.enums import PersonaSharingStatus
-from onyx.db.models import Document
-from onyx.db.models import HierarchyNode
-from onyx.db.models import Persona
-from onyx.db.models import PersonaLabel
-from onyx.db.models import StarterMessage
+from onyx.db.enums import (
+    HierarchyNodeType,
+    PersonaAccessLevel,
+    PersonaSharePermission,
+    PersonaSharingStatus,
+)
+from onyx.db.models import (
+    Document,
+    HierarchyNode,
+    Persona,
+    PersonaLabel,
+    StarterMessage,
+)
 from onyx.db.persona_sharing import derive_persona_sharing_status
+from onyx.integrations.models import (
+    PersonaIntegrationLink,
+    PersonaIntegrationSnapshot,
+)
 from onyx.server.features.document_set.models import DocumentSetSummary
 from onyx.server.features.tool.models import ToolSnapshot
 from onyx.server.features.tool.tool_visibility import should_expose_tool_to_fe
@@ -165,8 +172,13 @@ class PersonaUpsertRequest(BaseModel):
     # For Private Personas, who should be able to access these
     users: list[UUID] | None = None
     groups: list[int] | None = None
-    # e.g. ID of SearchTool or ImageGenerationTool or <USER_DEFINED_TOOL>
+    # Built-in tool ids. An old custom or MCP tool id adds its integration.
     tool_ids: list[int]
+    # The integrations of the agent with their action settings. None keeps
+    # the current links, except the links of integrations that have an
+    # OpenAPI tool or an old MCP tool: tool_ids replaces those, so a link that
+    # tool_ids does not select is removed.
+    integrations: list[PersonaIntegrationLink] | None = None
     remove_image: bool | None = None
     uploaded_image_id: str | None = None  # New field for uploaded image
     icon_name: str | None = (
@@ -179,16 +191,30 @@ class PersonaUpsertRequest(BaseModel):
     display_priority: int | None = None
     # Accept string UUIDs from frontend
     user_file_ids: list[str] | None = None
-    # Hierarchy nodes (folders, spaces, channels) attached for scoped search
-    hierarchy_node_ids: list[int] = Field(default_factory=list)
-    # Individual documents attached for scoped search
-    document_ids: list[str] = Field(default_factory=list)
+    # Hierarchy nodes (folders, spaces, channels) attached for scoped search.
+    # None leaves the stored attachments alone; [] clears them. Without this a
+    # client updating any other field had to read both lists back and resend
+    # them, which reverts an attachment added in between.
+    hierarchy_node_ids: list[int] | None = None
+    # Individual documents attached for scoped search; same None semantics
+    document_ids: list[str] | None = None
 
     # prompt fields
     system_prompt: str
     replace_base_system_prompt: bool = False
     task_prompt: str
     datetime_aware: bool
+
+    @field_validator("integrations")
+    @classmethod
+    def _one_link_for_each_integration(
+        cls, value: list[PersonaIntegrationLink] | None
+    ) -> list[PersonaIntegrationLink] | None:
+        if value is not None:
+            ids = [link.integration_id for link in value]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Each integration can appear only one time.")
+        return value
 
 
 class MinimalPersonaSnapshot(BaseModel):
@@ -229,6 +255,10 @@ class MinimalPersonaSnapshot(BaseModel):
     owner_group: PersonaOwnerGroupSnapshot | None
     # Computed for the requesting user when the list endpoint provides it
     user_permission: PersonaAccessLevel | None = None
+    # Per-action affordance map for the requesting user; empty on paths that don't
+    # stamp it (fail-closed on the client). List endpoints stamp it so each card
+    # doesn't refetch the full agent just to gate its icons.
+    permissions: dict[str, bool] = Field(default_factory=dict)
 
     @classmethod
     def from_model(
@@ -269,7 +299,7 @@ class MinimalPersonaSnapshot(BaseModel):
             name=persona.name,
             description=persona.description,
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],
@@ -335,6 +365,9 @@ class PersonaSnapshot(BaseModel):
     hierarchy_nodes: list[HierarchyNodeSnapshot] = Field(default_factory=list)
     # Individual documents attached for scoped search
     attached_documents: list[AttachedDocumentSnapshot] = Field(default_factory=list)
+    # Per-action affordance map for the requesting user, stamped by the endpoint. Empty
+    # where unstamped, so the client fails closed. Inherited by FullPersonaSnapshot.
+    permissions: dict[str, bool] = Field(default_factory=dict)
 
     # Embedded prompt fields (no longer separate prompt_ids)
     system_prompt: str | None = None
@@ -358,7 +391,7 @@ class PersonaSnapshot(BaseModel):
             builtin_persona=persona.builtin_persona,
             starter_messages=persona.starter_messages,
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],
@@ -402,6 +435,7 @@ class PersonaSnapshot(BaseModel):
 # This is used for flows which need to know all settings
 class FullPersonaSnapshot(PersonaSnapshot):
     search_start_date: datetime | None = None
+    integrations: list[PersonaIntegrationSnapshot] = Field(default_factory=list)
     # Per-requesting-user context, set by the single-persona endpoint
     user_permission: PersonaAccessLevel | None = None
     admin_count: int = 0
@@ -441,7 +475,7 @@ class FullPersonaSnapshot(PersonaSnapshot):
             public_permission=persona.public_permission,
             sharing_status=derive_persona_sharing_status(persona),
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],

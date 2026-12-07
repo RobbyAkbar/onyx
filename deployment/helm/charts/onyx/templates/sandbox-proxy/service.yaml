@@ -1,8 +1,8 @@
-{{- if eq (include "onyx.craftEnabled" .) "true" }}
+{{- if include "onyx.sandboxProxyEnabled" . }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "onyx.fullname" . }}-sandbox-proxy
+  name: {{ include "onyx.resourceName" (list . "sandbox-proxy") }}
   labels:
     {{- include "onyx.labels" . | nindent 4 }}
     app.kubernetes.io/component: sandbox-proxy
@@ -16,4 +16,10 @@ spec:
       port: {{ include "onyx.sandboxProxyPort" . }}
       targetPort: proxy
       protocol: TCP
+    {{- if include "onyx.craftFcRelayTls.enabled" . }}
+    - name: relay-tls
+      port: {{ include "onyx.craftFcRelayTls.port" . }}
+      targetPort: relay-tls
+      protocol: TCP
+    {{- end }}
 {{- end }}

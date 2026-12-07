@@ -1,16 +1,21 @@
 "use client";
 
 import { ChangeEvent, useMemo, useState } from "react";
-import { Button, LineItemButton, Tag, Text } from "@opal/components";
+import { useTranslations } from "next-intl";
+import {
+  Button,
+  Dropdown,
+  type DropdownItem,
+  InputTypeIn,
+  Text,
+} from "@opal/components";
 import { SvgUser, SvgUsers, SvgX } from "@opal/icons";
-import { cn } from "@opal/utils";
-import InputTypeIn from "@/refresh-components/inputs/InputTypeIn";
 import type { MinimalUserSnapshot } from "@/lib/types";
 import type { MinimalUserGroupSnapshot } from "@/hooks/useShareableGroups";
-import { SharePermissionMenu } from "@/sections/modals/SharePermissionMenu";
+import { SharePermissionMenu } from "@/lib/permissions/components";
 import {
-  PERMISSION_OPTIONS,
   type ShareAccessPermission,
+  useSharePermissionOptions,
 } from "@/sections/modals/shareAccessConstants";
 
 interface Suggestion {
@@ -18,6 +23,12 @@ interface Suggestion {
   label: string;
   shared: boolean;
   type: "group" | "user";
+}
+
+const NO_SELECTION: ReadonlySet<string> = new Set();
+
+function suggestionValue(suggestion: Suggestion): string {
+  return `${suggestion.type}-${suggestion.id}`;
 }
 
 export interface AddPeoplePickerProps {
@@ -29,11 +40,45 @@ export interface AddPeoplePickerProps {
   onAddUser: (user: MinimalUserSnapshot) => void;
   onRemoveGroup: (groupId: number) => void;
   onRemoveUser: (userId: string) => void;
-  onStagedPermissionChange: (permission: ShareAccessPermission) => void;
+  /** Left out with `stagedPermission`, the picker shows no permission menu:
+   * the share gives one fixed right. */
+  onStagedPermissionChange?: (permission: ShareAccessPermission) => void;
   stagedGroups: MinimalUserGroupSnapshot[];
-  stagedPermission: ShareAccessPermission;
+  stagedPermission?: ShareAccessPermission;
   stagedUsers: MinimalUserSnapshot[];
   users: MinimalUserSnapshot[];
+  /** False when the dialog lists the picked people itself, so they do not
+   * show twice. @default true */
+  showStaged?: boolean;
+}
+
+/** The people staged in the add field, and the picker props that edit them. */
+export function useStagedPeople() {
+  const [stagedUsers, setStagedUsers] = useState<MinimalUserSnapshot[]>([]);
+  const [stagedGroups, setStagedGroups] = useState<MinimalUserGroupSnapshot[]>(
+    []
+  );
+  const pickerProps = {
+    stagedUsers,
+    stagedGroups,
+    onAddUser: (user: MinimalUserSnapshot) =>
+      setStagedUsers((staged) => [...staged, user]),
+    onAddGroup: (group: MinimalUserGroupSnapshot) =>
+      setStagedGroups((staged) => [...staged, group]),
+    onRemoveUser: (userId: string) =>
+      setStagedUsers((staged) => staged.filter((user) => user.id !== userId)),
+    onRemoveGroup: (groupId: number) =>
+      setStagedGroups((staged) =>
+        staged.filter((group) => group.id !== groupId)
+      ),
+  } satisfies Partial<AddPeoplePickerProps>;
+  return {
+    stagedUsers,
+    stagedGroups,
+    setStagedUsers,
+    setStagedGroups,
+    pickerProps,
+  };
 }
 
 export function AddPeoplePicker({
@@ -50,8 +95,11 @@ export function AddPeoplePicker({
   stagedPermission,
   stagedUsers,
   users,
+  showStaged = true,
 }: AddPeoplePickerProps) {
+  const t = useTranslations("chat.modals.share");
   const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
 
   const stagedUserIds = useMemo(
     () => new Set(stagedUsers.map((user) => user.id)),
@@ -64,9 +112,6 @@ export function AddPeoplePicker({
 
   const suggestions = useMemo((): Suggestion[] => {
     const trimmedQuery = query.trim().toLowerCase();
-    if (!trimmedQuery) {
-      return [];
-    }
 
     const userSuggestions = users
       .filter((user) => user.email.toLowerCase().includes(trimmedQuery))
@@ -88,7 +133,12 @@ export function AddPeoplePicker({
         type: "group" as const,
       }));
 
-    return [...userSuggestions, ...groupSuggestions].slice(0, 8);
+    // An empty field suggests the groups first, so they show on open.
+    return (
+      trimmedQuery
+        ? [...userSuggestions, ...groupSuggestions]
+        : [...groupSuggestions, ...userSuggestions]
+    ).slice(0, 8);
   }, [
     existingGroupIds,
     existingUserIds,
@@ -99,14 +149,28 @@ export function AddPeoplePicker({
     users,
   ]);
 
-  const hasStagedItems = stagedUsers.length > 0 || stagedGroups.length > 0;
-  const permissionOptions = PERMISSION_OPTIONS;
+  const suggestionItems = suggestions.map(
+    (suggestion): DropdownItem => ({
+      kind: "option",
+      value: suggestionValue(suggestion),
+      title: suggestion.label,
+      icon: suggestion.type === "group" ? SvgUsers : SvgUser,
+      description:
+        suggestion.type === "group"
+          ? t("addPeople.groupSuggestion.description")
+          : undefined,
+      disabled: suggestion.shared,
+      tag: suggestion.shared
+        ? { color: "default", title: t("addPeople.sharedTag.label") }
+        : undefined,
+    })
+  );
+
+  const hasStagedItems =
+    showStaged && (stagedUsers.length > 0 || stagedGroups.length > 0);
+  const permissionOptions = useSharePermissionOptions();
 
   function handleSelectSuggestion(suggestion: Suggestion) {
-    if (suggestion.shared) {
-      return;
-    }
-
     if (suggestion.type === "user") {
       const user = users.find(
         (shareableUser) => shareableUser.id === suggestion.id
@@ -170,58 +234,48 @@ export function AddPeoplePicker({
 
       <div className="flex items-start gap-2">
         <div className="relative min-w-0 flex-1">
-          <InputTypeIn
-            clearButton
-            onChange={(event: ChangeEvent<HTMLInputElement>) =>
-              setQuery(event.target.value)
-            }
-            placeholder="Add users, groups, and accounts"
-            value={query}
-            variant={disabled ? "disabled" : "primary"}
-          />
-
-          {suggestions.length > 0 ? (
-            <div className="absolute left-0 right-0 top-[calc(100%+0.25rem)] z-20 rounded-12 border border-border-01 bg-background-tint-00 p-1 shadow-md">
-              <div className="flex flex-col gap-1">
-                {suggestions.map((suggestion) => (
-                  <div
-                    className={cn(suggestion.shared ? "opacity-60" : undefined)}
-                    key={`${suggestion.type}-${suggestion.id}`}
-                  >
-                    <LineItemButton
-                      description={
-                        suggestion.type === "group" ? "Group" : undefined
-                      }
-                      icon={suggestion.type === "group" ? SvgUsers : SvgUser}
-                      onClick={() => handleSelectSuggestion(suggestion)}
-                      rightChildren={
-                        suggestion.shared ? (
-                          <Tag color="gray" title="Shared" />
-                        ) : null
-                      }
-                      rounding="md"
-                      selectVariant="select-heavy"
-                      sizePreset="main-ui"
-                      state={suggestion.shared ? "filled" : "empty"}
-                      title={suggestion.label}
-                      variant="section"
-                      width="full"
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          <Dropdown
+            open={open && suggestions.length > 0}
+            onOpenChange={setOpen}
+            disabled={disabled}
+          >
+            <Dropdown.Trigger asChild typeIn behavior="open">
+              <InputTypeIn
+                clearButton
+                onChange={(event: ChangeEvent<HTMLInputElement>) => {
+                  setQuery(event.target.value);
+                  setOpen(true);
+                }}
+                placeholder={t("addPeople.searchInput.placeholder")}
+                aria-label={t("addPeople.searchInput.placeholder")}
+                value={query}
+                variant={disabled ? "disabled" : "primary"}
+              />
+            </Dropdown.Trigger>
+            <Dropdown.Data
+              label={t("addPeople.searchInput.placeholder")}
+              values={NO_SELECTION}
+              closeOnSelect
+              onSelect={(option) => {
+                const suggestion = suggestions.find(
+                  (candidate) => suggestionValue(candidate) === option.value
+                );
+                if (suggestion) handleSelectSuggestion(suggestion);
+              }}
+              items={suggestionItems}
+            />
+          </Dropdown>
         </div>
 
-        {hasStagedItems ? (
+        {hasStagedItems &&
+        onStagedPermissionChange &&
+        stagedPermission !== undefined ? (
           <div className="w-40 shrink-0">
             <SharePermissionMenu
-              ariaLabel="Select staged permission"
+              ariaLabel={t("addPeople.permissionMenu.ariaLabel")}
               onChange={onStagedPermissionChange}
               options={permissionOptions}
               value={stagedPermission}
-              width="full"
             />
           </div>
         ) : null}

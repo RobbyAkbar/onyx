@@ -1,10 +1,11 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useEffect, useRef } from "react";
 import { markdown } from "@opal/utils";
 import { useSWRConfig } from "swr";
 import { useFormikContext } from "formik";
-import { InputDivider } from "@opal/layouts";
+import { InputDivider, toast } from "@opal/layouts";
 import {
   LLMProviderFormProps,
   LLMProviderName,
@@ -15,7 +16,7 @@ import {
   useInitialValues,
   buildValidationSchema,
   BaseLLMFormValues,
-  mergeFetchedModelConfigurations,
+  withFetchedModels,
 } from "@/sections/modals/languageModels/utils";
 import { submitProvider } from "@/sections/modals/languageModels/svc";
 import { LLMProviderConfiguredSource } from "@/lib/analytics/utils";
@@ -27,7 +28,6 @@ import {
   ModelAccessField,
   ModalWrapper,
 } from "@/sections/modals/languageModels/shared";
-import { toast } from "@/hooks/useToast";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
 
 const DEFAULT_API_BASE = "https://api.tokenfactory.nebius.com/v1";
@@ -46,27 +46,24 @@ function NebiusTokenfactoryModalInternals({
   existingLlmProvider,
   isOnboarding,
 }: NebiusTokenfactoryModalInternalsProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const formikProps = useFormikContext<NebiusTokenfactoryModalValues>();
   const { setFieldValue } = formikProps;
 
-  const isFetchDisabled = !formikProps.values.api_base;
+  // A gateway can serve its catalog without a key.
+  const canFetch = !!formikProps.values.api_base;
 
-  const handleFetchModels = async () => {
+  const handleFetchModels = async (signal: AbortSignal) => {
     const { models, error } = await fetchNebiusTokenfactoryModels({
       api_base: formikProps.values.api_base,
       api_key: formikProps.values.api_key || undefined,
       provider_id: existingLlmProvider?.id ?? undefined,
+      signal,
     });
     if (error) {
       throw new Error(error);
     }
-    formikProps.setFieldValue(
-      "model_configurations",
-      mergeFetchedModelConfigurations(
-        models,
-        formikProps.values.model_configurations
-      )
-    );
+    return models;
   };
 
   // When editing a saved provider, the models load from the DB without the
@@ -85,30 +82,21 @@ function NebiusTokenfactoryModalInternals({
     })
       .then(({ models }) => {
         if (models.length > 0) {
-          setFieldValue(
-            "model_configurations",
-            mergeFetchedModelConfigurations(
-              models,
-              formikProps.values.model_configurations
-            )
-          );
+          formikProps.setValues(withFetchedModels(models));
         }
       })
       .catch(() => undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (
     <>
       <APIBaseField
-        subDescription="Nebius TokenFactory endpoint URL (including API version)."
+        subDescription={t("nebius.apiBaseField.description")}
         placeholder={DEFAULT_API_BASE}
       />
 
       <APIKeyField
-        subDescription={markdown(
-          "Paste your API key from [Nebius TokenFactory](https://tokenfactory.nebius.com/) to load the available models."
-        )}
+        subDescription={markdown(t("nebius.apiKeyField.description"))}
       />
 
       {!isOnboarding && (
@@ -121,7 +109,7 @@ function NebiusTokenfactoryModalInternals({
       <InputDivider />
       <ModelSelectionField
         shouldShowAutoUpdateToggle={false}
-        onRefetch={isFetchDisabled ? undefined : handleFetchModels}
+        onRefetch={canFetch ? handleFetchModels : undefined}
       />
 
       {!isOnboarding && (
@@ -142,12 +130,13 @@ export default function NebiusTokenfactoryModal({
   onSuccess,
   analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
 
   const onClose = () => onOpenChange?.(false);
 
-  const initialValues: NebiusTokenfactoryModalValues = useInitialValues(
+  const baseValues = useInitialValues(
     isOnboarding,
     LLMProviderName.NEBIUS_TOKENFACTORY,
     existingLlmProvider
@@ -156,11 +145,12 @@ export default function NebiusTokenfactoryModal({
   // Nebius TokenFactory always uses the same base; default it whenever it's
   // missing (new provider, or an edit where the base wasn't persisted) so the
   // model refetch always has a valid endpoint.
-  if (!initialValues.api_base) {
-    initialValues.api_base = DEFAULT_API_BASE;
-  }
+  const initialValues: NebiusTokenfactoryModalValues = {
+    ...baseValues,
+    api_base: baseValues.api_base || DEFAULT_API_BASE,
+  };
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiBase: true,
     apiKey: true,
   });
@@ -174,6 +164,7 @@ export default function NebiusTokenfactoryModal({
       validationSchema={validationSchema}
       onSubmit={async (values, { setSubmitting, setStatus }) => {
         await submitProvider({
+          t,
           analyticsSource:
             analyticsSource ??
             (isOnboarding
@@ -192,11 +183,6 @@ export default function NebiusTokenfactoryModal({
               await onSuccess();
             } else {
               await refreshLlmProviderCaches(mutate);
-              toast.success(
-                existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
-              );
             }
           },
         });

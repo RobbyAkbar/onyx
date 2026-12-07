@@ -1,108 +1,216 @@
-"""Classify an intercepted HTTPS request into a gated action.
+"""Classify an intercepted HTTPS request into a gated action of an integration.
 
-The gate addon treats both a `None` return and any matcher exception as
-"not gated" — the real security boundary is the proxy's iptables egress
-lockdown, not this heuristic.
+A `None` result identifies unrelated traffic. MCP protocol requests retain their target.
+Exceptions are failures and must never authorize credential injection.
 """
 
 import json
-import re
-from collections.abc import Iterable
-from typing import Any
-from typing import Protocol
+from collections.abc import Collection
+from typing import Any, Protocol
 from urllib.parse import parse_qs
 from uuid import UUID
 
 from mitmproxy import http
+from sqlalchemy.orm import Session
 
 from onyx.db.engine.sql_engine import get_session_with_tenant
-from onyx.db.external_app import get_external_apps
-from onyx.db.models import ExternalApp
-from onyx.external_apps.credentials import app_is_available
-from onyx.external_apps.matching.engine import AllMatchedActions
-from onyx.external_apps.matching.engine import apply_credential_gate
-from onyx.external_apps.matching.engine import recognize_actions
+from onyx.db.enums import (
+    ActionPolicy,
+    IntegrationActionPolicyValue,
+    IntegrationKind,
+)
+from onyx.db.integration import list_enabled_integrations_by_id
+from onyx.db.models import Integration
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
+from onyx.external_apps.matching.engine import (
+    AllMatchedActions,
+    GatedTarget,
+    MatchedAction,
+)
 from onyx.external_apps.matching.request import ProxiedRequest
+from onyx.integrations.models import RequestMatch
+from onyx.integrations.policy import chat_session_integrations
+from onyx.integrations.registry import get_kind_handler
+from onyx.sandbox_proxy.models import McpProtocolRequest
+from onyx.sandbox_proxy.resolvers.mcp_matching import IntegrationMatchTarget, may_match
+from onyx.sandbox_proxy.usable_integrations import UsableIntegrations
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
+_ACTION_POLICY_FOR_VALUE: dict[IntegrationActionPolicyValue, ActionPolicy] = {
+    IntegrationActionPolicyValue.ALLOW: ActionPolicy.ALWAYS,
+    IntegrationActionPolicyValue.AUTO: ActionPolicy.ASK,
+    IntegrationActionPolicyValue.ASK: ActionPolicy.ASK,
+    IntegrationActionPolicyValue.BLOCKED: ActionPolicy.DENY,
+}
+
 
 class RequestEvaluator(Protocol):
     def evaluate(
-        self, request: http.Request, tenant_id: str, user_id: UUID
-    ) -> AllMatchedActions | None: ...
+        self,
+        request: http.Request,
+        tenant_id: str,
+        user_id: UUID,
+        session_tag: UUID | None = None,
+    ) -> AllMatchedActions | McpProtocolRequest | None: ...
 
 
-def resolve_app_for_url(
-    url: str,
-    apps: Iterable[ExternalApp],
-) -> ExternalApp | None:
-    """Return the first ``app`` whose any ``upstream_url_patterns`` entry matches
-    ``url``, or ``None`` if no connected app claims it.
+def _proxied_request(request: http.Request) -> ProxiedRequest:
+    return ProxiedRequest(
+        method=request.method or "",
+        path=request.path or "",
+        body=request.raw_content,
+        url=request.url,
+        headers=dict(request.headers.items()),
+    )
 
-    ``apps`` is expected id-ordered (as ``get_external_apps`` returns it), so the
-    lowest-id app wins when patterns overlap. A malformed built-in regex is
-    skipped rather than failing resolution for every other app.
+
+def _matches(
+    candidates: list[tuple[Integration, IntegrationMatchTarget]],
+    request: ProxiedRequest,
+    db_session: Session,
+) -> list[tuple[Integration, IntegrationMatchTarget, RequestMatch]]:
+    matches: list[tuple[Integration, IntegrationMatchTarget, RequestMatch]] = []
+    for integration, target in candidates:
+        # An error blocks the request: skipping the integration could let a
+        # broader one claim it with its own credential.
+        if target.load_error is not None:
+            raise OnyxError(OnyxErrorCode.INVALID_INPUT, target.load_error)
+        match = get_kind_handler(integration.kind).match_request(
+            integration, target, request, db_session
+        )
+        if match is not None:
+            matches.append((integration, target, match))
+    return matches
+
+
+def _pick(
+    matches: list[tuple[Integration, IntegrationMatchTarget, RequestMatch]],
+) -> tuple[Integration, IntegrationMatchTarget, RequestMatch] | None:
+    """An API integration wins over an MCP server on a shared host, and the
+    lowest id wins between API integrations. Between MCP servers the longest
+    path prefix wins; a tie has no single owner, so nothing is picked and the
+    credential resolver blocks the request."""
+    api = [match for match in matches if match[0].kind is IntegrationKind.API]
+    if api:
+        return min(api, key=lambda match: match[0].id)
+    if not matches:
+        return None
+    longest = max(match.path_prefix_length for _, _, match in matches)
+    winners = [m for m in matches if m[2].path_prefix_length == longest]
+    if len(winners) > 1:
+        logger.warning(
+            "mcp_target_ambiguous integrations=%s",
+            sorted(integration.id for integration, _, _ in winners),
+        )
+        return None
+    return winners[0]
+
+
+class IntegrationRequestEvaluator(RequestEvaluator):
+    """Matches a request against the integrations that the sandbox owner
+    turned on, or for a ``session_tag`` of a chat of the owner, the
+    integrations of the agent of that chat. The gate applies the stored
+    policies.
+
+    * an MCP protocol message gives ``McpProtocolRequest``;
+    * an MCP body that does not parse gives one blocked action;
+    * a request that no integration of the user claims gives ``None``. A
+      request to the host of an MCP server is then blocked by the
+      credential resolver.
     """
-    for app in apps:
-        for regex in app.upstream_url_regexes:
-            try:
-                if re.fullmatch(regex, url):
-                    return app
-            except re.error:
-                logger.warning(
-                    "skipping malformed upstream_url_pattern app_id=%s pattern=%r",
-                    app.id,
-                    regex,
-                )
-    return None
 
-
-class ExternalAppRequestEvaluator(RequestEvaluator):
-    """Matches a request against the tenant's connected external apps.
-
-    Opens its own short tenant-scoped DB session (mirrors ``IdentityResolver``):
-    load the tenant's apps, resolve the one owning the request URL, recognise the
-    catalog action(s) via ``recognize_actions``, then apply the credential gate via
-    ``apply_credential_gate`` to produce the verdict.
-    """
+    def __init__(self, usable: UsableIntegrations | None = None) -> None:
+        self._usable = usable or UsableIntegrations()
 
     def evaluate(
-        self, request: http.Request, tenant_id: str, user_id: UUID
-    ) -> AllMatchedActions | None:
+        self,
+        request: http.Request,
+        tenant_id: str,
+        user_id: UUID,
+        session_tag: UUID | None = None,
+    ) -> AllMatchedActions | McpProtocolRequest | None:
+        candidates = [
+            target
+            for target in self._usable.targets(tenant_id)
+            if may_match(target, request)
+        ]
+        if not candidates:
+            return None
+        usable = self._usable_ids(tenant_id, user_id, session_tag)
+        candidates = [c for c in candidates if c.integration_id in usable]
+        if not candidates:
+            return None
         with get_session_with_tenant(tenant_id=tenant_id) as db:
-            apps = get_external_apps(db)
-            app = resolve_app_for_url(request.url, apps)
-            if app is None:
-                return None
-
-            # Catalog path matchers test the URL path only; mitmproxy's
-            # `request.path` carries the query string, so drop it.
-            proxied = ProxiedRequest(
-                method=request.method or "",
-                path=(request.path or "").split("?", 1)[0],
-                body=request.raw_content,
+            integrations = {
+                integration.id: integration
+                for integration in list_enabled_integrations_by_id(
+                    db, [c.integration_id for c in candidates]
+                )
+            }
+            picked = _pick(
+                _matches(
+                    [
+                        (integrations[c.integration_id], c)
+                        for c in candidates
+                        if c.integration_id in integrations
+                    ],
+                    _proxied_request(request),
+                    db,
+                )
             )
-            matched_actions = apply_credential_gate(
-                app,
-                proxied,
-                recognize_actions(db, app, proxied),
-                is_available=app_is_available(db, app, user_id),
-            )
-            if matched_actions is None:
+            if picked is None:
                 return None
-
-        # Engine leaves `payload` empty — we own the raw content + content-type.
-        payload = _decode_body(
-            request.raw_content or b"",
-            (request.headers.get("content-type") or "").lower(),
+            integration, match_target, match = picked
+            target = GatedTarget(
+                integration_id=integration.id,
+                kind=integration.kind,
+                app_name=integration.name,
+                api_shape=match_target.api_shape,
+            )
+        if not match.actions:
+            return McpProtocolRequest(target=target)
+        return AllMatchedActions(
+            actions=tuple(
+                MatchedAction(
+                    action_type=action.action_key,
+                    display_name=action.display_name,
+                    description=action.description,
+                    policy=_ACTION_POLICY_FOR_VALUE[action.default_policy],
+                )
+                for action in match.actions
+            ),
+            target=target,
+            payload=_request_payload(request),
         )
-        return matched_actions.model_copy(update={"payload": payload or {}})
+
+    def _usable_ids(
+        self, tenant_id: str, user_id: UUID, session_tag: UUID | None
+    ) -> Collection[int]:
+        """A custom agent or a task uses its linked integrations, turned on
+        or not, so a chat reads the integrations of its agent."""
+        if session_tag is not None:
+            with get_session_with_tenant(tenant_id=tenant_id) as db:
+                held = chat_session_integrations(db, user_id, session_tag)
+            if held is not None:
+                return held.keys()
+        return self._usable.get(tenant_id, user_id).on
+
+
+def _request_payload(request: http.Request) -> dict[str, Any]:
+    # The engine leaves `payload` empty — evaluators own raw content + type.
+    decoded = _decode_body(
+        request.raw_content or b"",
+        (request.headers.get("content-type") or "").lower(),
+    )
+    return decoded or {}
 
 
 def _decode_body(body: bytes, content_type: str) -> dict[str, Any] | None:
-    if "application/json" in content_type:
+    media_type = content_type.split(";", 1)[0].strip()
+    if media_type == "application/json" or media_type.endswith("+json"):
         try:
             decoded = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -118,7 +226,8 @@ def _decode_body(body: bytes, content_type: str) -> dict[str, Any] | None:
 
     if "application/x-www-form-urlencoded" in content_type:
         try:
-            raw = parse_qs(body.decode("utf-8"))
+            # The card shows an empty field: it can clear a value.
+            raw = parse_qs(body.decode("utf-8"), keep_blank_values=True)
         except UnicodeDecodeError:
             return None
         # Collapse parse_qs's list-per-key to match the JSON shape.

@@ -1,17 +1,13 @@
 import base64
-from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
-from requests.exceptions import HTTPError
-from requests.exceptions import RequestException
-from requests.exceptions import Timeout
+from requests.exceptions import HTTPError, RequestException, Timeout
 from urllib3.util.retry import Retry
 
+from onyx.connectors.outbound_http import connector_http_session
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -79,8 +75,7 @@ class HighspotClient:
         self.base_url = base_url.rstrip("/") + "/"
         self.timeout = timeout
 
-        # Set up session with retry logic
-        self.session = requests.Session()
+        session = requests.Session()
         retry_strategy = Retry(
             total=max_retries,
             backoff_factor=backoff_factor,
@@ -88,8 +83,9 @@ class HighspotClient:
             allowed_methods=["GET", "POST", "PUT", "DELETE"],
         )
         adapter = HTTPAdapter(max_retries=retry_strategy)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        self.session = connector_http_session(session)
 
         # Set up authentication
         self._setup_auth()
@@ -159,25 +155,26 @@ class HighspotClient:
 
         except HTTPError as e:
             status_code = e.response.status_code
-            error_msg = str(e)
-
-            try:
-                error_data = e.response.json()
-                if isinstance(error_data, dict):
-                    error_msg = error_data.get("message", str(e))
-            except (ValueError, KeyError):
-                pass
+            # Highspot sends some errors as plain text (e.g. the licensing
+            # 403), so the body goes to the log with the reason.
+            logger.warning(
+                "Highspot answered %s to %s %s: %s",
+                status_code,
+                method,
+                endpoint,
+                e.response.text.strip()[:500],
+            )
 
             if status_code == 401:
-                raise HighspotAuthenticationError(f"Authentication failed: {error_msg}")
+                raise HighspotAuthenticationError("Authentication failed (HTTP 401)")
             elif status_code == 429:
                 retry_after = e.response.headers.get("Retry-After")
                 raise HighspotRateLimitError(
-                    f"Rate limit exceeded: {error_msg}", retry_after=retry_after
+                    "Rate limit exceeded (HTTP 429)", retry_after=retry_after
                 )
             else:
                 raise HighspotClientError(
-                    f"API error {status_code}: {error_msg}", status_code=status_code
+                    f"API error {status_code}", status_code=status_code
                 )
 
         except Timeout:

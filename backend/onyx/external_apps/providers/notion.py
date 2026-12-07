@@ -1,22 +1,28 @@
 import base64
 from typing import Any
 
-from onyx.configs.app_configs import EXT_APP_NOTION_CLIENT_ID
-from onyx.configs.app_configs import EXT_APP_NOTION_CLIENT_SECRET
-from onyx.db.enums import EndpointPolicy
-from onyx.db.enums import ExternalAppType
+from onyx.configs.app_configs import (
+    EXT_APP_NOTION_CLIENT_ID,
+    EXT_APP_NOTION_CLIENT_SECRET,
+)
+from onyx.db.enums import ActionPolicy, ExternalAppType
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.external_apps.providers.actions import EndpointSpec
-from onyx.external_apps.providers.actions import ExternalAppAction
-from onyx.external_apps.providers.actions import RestRoute
-from onyx.external_apps.providers.base import AdminDescriptorSpec
-from onyx.external_apps.providers.base import OAuthExternalAppProvider
-from onyx.external_apps.providers.base import OAuthFlowSpec
-from onyx.external_apps.providers.base import OAuthProviderSpec
-from onyx.external_apps.providers.base import OnyxManagedExtApp
-from onyx.external_apps.providers.base import OrgCredentialField
-from onyx.external_apps.providers.base import TokenExchangeRequest
+from onyx.external_apps.providers.actions import (
+    EndpointSpec,
+    ExternalAppAction,
+    RestRoute,
+)
+from onyx.external_apps.providers.base import (
+    AdminDescriptorSpec,
+    OAuthExternalAppProvider,
+    OAuthFlowSpec,
+    OAuthProviderSpec,
+    OnyxManagedExtApp,
+    OrgCredentialField,
+    TokenExchangeRequest,
+)
+from onyx.oauth.protocol import build_authorization_code_token_body
 
 # Pinned across the provider and the sandbox skill so request-shaping stays
 # consistent with what the OAuth exchange negotiated. 2025-09-03 is the current
@@ -65,14 +71,14 @@ _ENDPOINTS: list[EndpointSpec] = [
             RestRoute(method="GET", path="/v1/users"),
             RestRoute(method="GET", path="/v1/users/{user_id}"),
         ),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.SEARCH,
         normalised_name="Search",
         description="Search all pages and data sources the integration can access.",
         matches=(RestRoute(method="POST", path="/v1/search"),),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.PAGES_READ,
@@ -84,7 +90,7 @@ _ENDPOINTS: list[EndpointSpec] = [
                 method="GET", path="/v1/pages/{page_id}/properties/{property_id}"
             ),
         ),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.BLOCKS_READ,
@@ -94,21 +100,21 @@ _ENDPOINTS: list[EndpointSpec] = [
             RestRoute(method="GET", path="/v1/blocks/{block_id}"),
             RestRoute(method="GET", path="/v1/blocks/{block_id}/children"),
         ),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.DATABASES_READ,
         normalised_name="Read databases",
         description="List a database's data sources (each with an id and name).",
         matches=(RestRoute(method="GET", path="/v1/databases/{database_id}"),),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.DATA_SOURCES_READ,
         normalised_name="Read data sources",
         description="Fetch a data source's schema (its property definitions).",
         matches=(RestRoute(method="GET", path="/v1/data_sources/{data_source_id}"),),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.DATA_SOURCES_QUERY,
@@ -117,14 +123,14 @@ _ENDPOINTS: list[EndpointSpec] = [
         matches=(
             RestRoute(method="POST", path="/v1/data_sources/{data_source_id}/query"),
         ),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.COMMENTS_READ,
         normalised_name="Read comments",
         description="List the unresolved comments on a page or block.",
         matches=(RestRoute(method="GET", path="/v1/comments"),),
-        default_policy=EndpointPolicy.ALWAYS,
+        default_policy=ActionPolicy.ALWAYS,
     ),
     EndpointSpec(
         id=NotionAction.PAGES_CREATE,
@@ -203,15 +209,10 @@ class NotionProvider(OAuthExternalAppProvider, OnyxManagedExtApp):
             # `owner=user` is required by Notion's public OAuth flow so the
             # authorization is granted on behalf of the connecting user.
             extra_authorize_params={
-                "response_type": "code",
                 "owner": "user",
             },
         ),
         descriptor=AdminDescriptorSpec(
-            description=(
-                "Search, read, and write Notion pages, databases, blocks, and "
-                "comments on the user's behalf."
-            ),
             upstream_url_patterns=["https://api\\.notion\\.com/.*"],
             auth_template={"Authorization": "Bearer {access_token}"},
             required_org_credential_fields=[
@@ -234,14 +235,15 @@ class NotionProvider(OAuthExternalAppProvider, OnyxManagedExtApp):
                     secret=True,
                 ),
             ],
-            setup_instructions=(
-                "In Notion: notion.so/my-integrations → New integration → set "
-                "type to Public. Under OAuth Domain & URIs, add this Onyx "
-                "instance's callback URL (/craft/v1/apps/oauth/callback) as a "
-                "Redirect URI. Configure the integration's capabilities (read "
-                "and/or write content). Save, then copy the OAuth Client ID and "
-                "Client Secret and paste them below."
-            ),
+            setup_steps=[
+                "Create a new integration.",
+                "Set the integration type to Public.",
+                "Under OAuth Domain & URIs, add the callback URL as a Redirect URI.",
+                "Select the capabilities: read content, write content, or both.",
+                "Save, then copy the OAuth Client ID and Client Secret.",
+                "Paste the OAuth Client ID and Client Secret into the fields.",
+            ],
+            setup_url="https://www.notion.so/my-integrations",
         ),
         endpoint_catalog=_ENDPOINTS,
     )
@@ -252,11 +254,20 @@ class NotionProvider(OAuthExternalAppProvider, OnyxManagedExtApp):
     }
 
     def build_token_exchange_request(
-        self, code: str, client_id: str, client_secret: str, redirect_uri: str
+        self,
+        code: str,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        *,
+        code_verifier: str | None = None,
     ) -> TokenExchangeRequest:
         # Notion requires HTTP Basic client authentication and a JSON body for
         # the token exchange (client_id/client_secret are NOT accepted in the
         # form body), so override the default RFC-6749 form-encoded request.
+        if code_verifier is not None:
+            raise ValueError("Notion OAuth does not support PKCE")
+
         basic = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode(
             "ascii"
         )
@@ -267,11 +278,10 @@ class NotionProvider(OAuthExternalAppProvider, OnyxManagedExtApp):
                 "Accept": "application/json",
                 "Notion-Version": _NOTION_VERSION,
             },
-            body={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect_uri,
-            },
+            body=build_authorization_code_token_body(
+                code=code,
+                redirect_uri=redirect_uri,
+            ),
             json_encoded=True,
         )
 

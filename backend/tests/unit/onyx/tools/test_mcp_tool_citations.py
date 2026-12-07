@@ -1,183 +1,191 @@
-"""Tests for MCPTool citable-document support.
-
-When an MCP server opts in via ``emit_documents``, a tool result shaped as
-``{"documents": [...]}`` is surfaced as citable SearchDocs (chip citations +
-source panel) instead of raw custom-tool JSON. When it does not opt in, or the
-result is not document-shaped, the original custom-tool JSON path is preserved.
-"""
+"""MCP servers with emit_documents: a result shaped as {"documents": [...]} becomes
+citable SearchDocs, so the agent adds the documents to its citations and sources
+and the renderer shows them as documents. Other results keep the raw JSON path."""
 
 import json
-from unittest.mock import MagicMock
+from typing import Any
 from unittest.mock import patch
 
-import pytest
+from mcp.types import CallToolResult, TextContent
 
+from onyx.agents.tools import ToolInvocation
+from onyx.chat.tool_results import tool_result_sources
 from onyx.context.search.models import SearchDocsResponse
-from onyx.db.enums import MCPAuthenticationType
-from onyx.server.query_and_chat.placement import Placement
-from onyx.tools.models import CustomToolCallSummary
-from onyx.tools.models import MCPToolOverrideKwargs
-from onyx.tools.tool_implementations.mcp.mcp_tool import MCP_DOC_ID_PREFIX
-from onyx.tools.tool_implementations.mcp.mcp_tool import MCPTool
+from onyx.db.enums import IntegrationAuthMethod
+from onyx.integrations.call_credentials import CallCredentials
+from onyx.llm.cancellation import CancellationSignal
+from onyx.llm.models import ToolResult
+from onyx.tools.interface import CITATIONS_PER_TOOL_CALL
+from onyx.tools.models import CustomToolCallSummary, ToolContext
+from onyx.tools.tool_implementations.mcp.mcp_tool import (
+    MCP_DOC_ID_PREFIX,
+    MCPTool,
+    citable_documents_result,
+)
+
+MODULE = "onyx.tools.tool_implementations.mcp.mcp_tool"
+
+_CREDENTIALS = CallCredentials(
+    integration_id=1,
+    auth_method=IntegrationAuthMethod.API_KEY,
+    connection_id=7,
+    connection_user_id=None,
+    headers={"Authorization": "Bearer valid"},
+)
+
+_ENVELOPE: dict[str, Any] = {
+    "documents": [
+        {
+            "id": "doc-1",
+            "title": "Drilling report",
+            "content": "Well A reached target depth.",
+            "url": "https://example.com/doc-1",
+            "updated_at": "2026-07-01T10:00:00Z",
+            "metadata": {"well": "A", "tags": ["drilling", "report"]},
+        },
+        {"id": "doc-2", "title": "Mud log", "content": "Losses at 1200 m."},
+    ]
+}
 
 
-def _make_tool(emit_documents: bool = True) -> MCPTool:
-    mcp_server = MagicMock()
-    mcp_server.name = "microo"
-    mcp_server.server_url = "http://mcp.example"
-    mcp_server.auth_type = MCPAuthenticationType.NONE
-    mcp_server.transport = None
-    mcp_server.emit_documents = emit_documents
+def _tool(emit_documents: bool) -> MCPTool:
     return MCPTool(
-        tool_id=1,
-        emitter=MagicMock(),
-        mcp_server=mcp_server,
-        tool_name="search_docs",
-        tool_description="Search Microo docs",
+        integration_id=1,
+        integration_name="Docs",
+        integration_description=None,
+        server_url="https://mcp.example",
+        transport=None,
+        tool_name="search",
+        tool_description="Search documents",
         tool_definition={"type": "object", "properties": {}},
-        connection_config=None,
+        acting_user_id=None,
+        credentials=_CREDENTIALS,
+        emit_documents=emit_documents,
     )
 
 
-_ENVELOPE = json.dumps(
-    {
+def _run(tool: MCPTool, text: str, context: ToolContext | None = None) -> ToolResult:
+    with patch(
+        f"{MODULE}.call_mcp_tool",
+        return_value=CallToolResult(content=[TextContent(type="text", text=text)]),
+    ):
+        response = tool.run(
+            ToolInvocation(
+                call_id="call",
+                arguments={"question": "target depth"},
+                cancellation=CancellationSignal(),
+                update=lambda _: None,
+            ),
+            context or ToolContext(),
+        )
+    assert isinstance(response, ToolResult)
+    return response
+
+
+def _citable(
+    value: Any, context: ToolContext | None = None, call_index: int = 0
+) -> ToolResult | None:
+    return citable_documents_result(
+        value,
+        arguments={"question": "target depth", "limit": 5},
+        context=context or ToolContext(),
+        call_index=call_index,
+    )
+
+
+def test_valid_envelope_builds_search_docs_response() -> None:
+    result = _citable(json.dumps(_ENVELOPE), ToolContext(next_citation_num=4))
+
+    assert result is not None
+    details = result.details
+    assert isinstance(details, SearchDocsResponse)
+    assert details.citation_mapping == {
+        4: f"{MCP_DOC_ID_PREFIX}doc-1",
+        5: f"{MCP_DOC_ID_PREFIX}doc-2",
+    }
+    assert details.queries == ["target depth"]
+    first = details.search_docs[0]
+    assert first.semantic_identifier == "Drilling report"
+    assert first.link == "https://example.com/doc-1"
+    assert first.metadata == {"well": "A", "tags": ["drilling", "report"]}
+    assert first.updated_at is not None
+    assert "[4] Drilling report (id: doc-1)" in result.content
+    # The agent reads its citations from the details.
+    sources = tool_result_sources(details)
+    assert sources is not None
+    assert set(sources.citations) == {4, 5}
+
+
+def test_dict_input_is_accepted() -> None:
+    assert _citable(_ENVELOPE) is not None
+
+
+def test_already_cited_document_keeps_its_number() -> None:
+    context = ToolContext(
+        next_citation_num=10, citation_mapping={3: f"{MCP_DOC_ID_PREFIX}doc-2"}
+    )
+    result = _citable(_ENVELOPE, context)
+
+    assert result is not None
+    assert isinstance(result.details, SearchDocsResponse)
+    assert result.details.citation_mapping == {
+        10: f"{MCP_DOC_ID_PREFIX}doc-1",
+        3: f"{MCP_DOC_ID_PREFIX}doc-2",
+    }
+
+
+def test_parallel_calls_draw_from_separate_blocks() -> None:
+    result = _citable(_ENVELOPE, ToolContext(next_citation_num=1), call_index=2)
+
+    assert result is not None
+    assert isinstance(result.details, SearchDocsResponse)
+    assert min(result.details.citation_mapping) == 1 + 2 * CITATIONS_PER_TOOL_CALL
+
+
+def test_not_document_shaped_returns_none() -> None:
+    assert _citable("not json") is None
+    assert _citable(json.dumps({"results": []})) is None
+    assert _citable(json.dumps({"documents": []})) is None
+    assert _citable(json.dumps(["a", "b"])) is None
+    assert _citable(42) is None
+
+
+def test_entries_missing_required_fields_are_skipped() -> None:
+    envelope = {
         "documents": [
-            {
-                "id": "abc-123",
-                "title": "CV ROBBY 2026.pdf",
-                "url": "https://microo.apps.paramalab.dev/files/details/abc-123",
-                "content": "Robby Akbar\nBekasi, Indonesia",
-                "updated_at": "2026-07-08T09:05:27Z",
-                "metadata": {"collectionId": "col-1"},
-            },
-            {
-                "id": "def-456",
-                "title": "Second doc",
-                "content": "second body",
-            },
+            {"title": "No id", "content": "x"},
+            {"id": "no-title", "content": "x"},
+            {"id": "no-content", "title": "No content"},
+            "not a dict",
+            {"id": "ok", "title": "Kept", "content": ""},
         ]
     }
-)
+    result = _citable(envelope)
+
+    assert result is not None
+    assert isinstance(result.details, SearchDocsResponse)
+    assert [doc.document_id for doc in result.details.search_docs] == [
+        f"{MCP_DOC_ID_PREFIX}ok"
+    ]
+    assert _citable({"documents": [{"title": "No id", "content": "x"}]}) is None
 
 
-class TestBuildCitableDocumentsResponse:
-    def test_valid_envelope_builds_search_docs_response(self) -> None:
-        tool = _make_tool()
-        resp = tool._build_citable_documents_response(
-            tool_result=_ENVELOPE,
-            starting_citation_num=5,
-            placement=Placement(turn_index=0),
-        )
-        assert resp is not None
-        rich = resp.rich_response
-        assert isinstance(rich, SearchDocsResponse)
-        assert [d.document_id for d in rich.search_docs] == [
-            f"{MCP_DOC_ID_PREFIX}abc-123",
-            f"{MCP_DOC_ID_PREFIX}def-456",
-        ]
-        # Citation numbers start at the provided base and increment
-        assert rich.citation_mapping == {
-            5: f"{MCP_DOC_ID_PREFIX}abc-123",
-            6: f"{MCP_DOC_ID_PREFIX}def-456",
-        }
-        # LLM-facing text carries [N] labels matching the mapping so the model
-        # knows which number to cite.
-        assert "[5] CV ROBBY 2026.pdf" in resp.llm_facing_response
-        assert "[6] Second doc" in resp.llm_facing_response
-        # url -> link, metadata coerced to str, updated_at parsed
-        first = rich.search_docs[0]
-        assert first.link == "https://microo.apps.paramalab.dev/files/details/abc-123"
-        assert first.metadata == {"collectionId": "col-1"}
-        assert first.updated_at is not None
-        # doc without url -> link None
-        assert rich.search_docs[1].link is None
+def test_run_returns_documents_when_opted_in() -> None:
+    response = _run(_tool(emit_documents=True), json.dumps(_ENVELOPE))
 
-    def test_non_json_returns_none(self) -> None:
-        tool = _make_tool()
-        assert (
-            tool._build_citable_documents_response(
-                tool_result="not json at all",
-                starting_citation_num=1,
-                placement=Placement(turn_index=0),
-            )
-            is None
-        )
-
-    def test_missing_documents_key_returns_none(self) -> None:
-        tool = _make_tool()
-        assert (
-            tool._build_citable_documents_response(
-                tool_result=json.dumps({"result": "ok"}),
-                starting_citation_num=1,
-                placement=Placement(turn_index=0),
-            )
-            is None
-        )
-
-    def test_empty_documents_returns_none(self) -> None:
-        tool = _make_tool()
-        assert (
-            tool._build_citable_documents_response(
-                tool_result=json.dumps({"documents": []}),
-                starting_citation_num=1,
-                placement=Placement(turn_index=0),
-            )
-            is None
-        )
-
-    def test_entries_missing_required_fields_are_skipped(self) -> None:
-        tool = _make_tool()
-        envelope = json.dumps(
-            {"documents": [{"id": "x"}, {"title": "no id", "content": "c"}]}
-        )
-        # First entry missing title/content, second missing id -> all skipped.
-        assert (
-            tool._build_citable_documents_response(
-                tool_result=envelope,
-                starting_citation_num=1,
-                placement=Placement(turn_index=0),
-            )
-            is None
-        )
+    assert not response.is_error
+    assert isinstance(response.details, SearchDocsResponse)
+    assert len(response.details.search_docs) == 2
 
 
-class TestRunCitableBranch:
-    def test_run_emits_documents_when_opted_in(self) -> None:
-        tool = _make_tool(emit_documents=True)
-        with patch(
-            "onyx.tools.tool_implementations.mcp.mcp_tool.call_mcp_tool",
-            return_value=_ENVELOPE,
-        ):
-            resp = tool.run(
-                Placement(turn_index=0),
-                override_kwargs=MCPToolOverrideKwargs(starting_citation_num=1),
-            )
-        assert isinstance(resp.rich_response, SearchDocsResponse)
+def test_run_keeps_json_when_not_opted_in() -> None:
+    response = _run(_tool(emit_documents=False), json.dumps(_ENVELOPE))
 
-    def test_run_falls_back_to_json_when_not_opted_in(self) -> None:
-        tool = _make_tool(emit_documents=False)
-        with patch(
-            "onyx.tools.tool_implementations.mcp.mcp_tool.call_mcp_tool",
-            return_value=_ENVELOPE,
-        ):
-            resp = tool.run(
-                Placement(turn_index=0),
-                override_kwargs=MCPToolOverrideKwargs(starting_citation_num=1),
-            )
-        assert isinstance(resp.rich_response, CustomToolCallSummary)
-
-    def test_run_falls_back_when_result_not_document_shaped(self) -> None:
-        tool = _make_tool(emit_documents=True)
-        with patch(
-            "onyx.tools.tool_implementations.mcp.mcp_tool.call_mcp_tool",
-            return_value=json.dumps({"result": "plain"}),
-        ):
-            resp = tool.run(
-                Placement(turn_index=0),
-                override_kwargs=MCPToolOverrideKwargs(starting_citation_num=1),
-            )
-        assert isinstance(resp.rich_response, CustomToolCallSummary)
+    assert isinstance(response.details, CustomToolCallSummary)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-xv"])
+def test_run_falls_back_when_result_not_document_shaped() -> None:
+    response = _run(_tool(emit_documents=True), json.dumps({"answer": 42}))
+
+    assert isinstance(response.details, CustomToolCallSummary)
+    assert json.loads(response.content) == {"tool_result": {"answer": 42}}

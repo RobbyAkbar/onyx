@@ -1,15 +1,54 @@
-"""Hardened OIDC client for multi-IdP SSO. Two guarantees on top of the
-stock client: the email claim is trusted only when the IdP marks it
-verified, and the discovery document's issuer must own the configured
-discovery URL, so one provider's tokens cannot be replayed against another
-provider's callback (OIDC mix-up defense)."""
+"""Hardened OIDC client for multi-IdP SSO, plus the logging of token-exchange
+failures. Two guarantees on top of the stock client: the email claim is
+trusted only when the IdP marks it verified, and the discovery document's
+issuer must own the configured discovery URL, so one provider's tokens cannot
+be replayed against another provider's callback (OIDC mix-up defense)."""
 
-from urllib.parse import unquote
-from urllib.parse import urlsplit
+from contextlib import AbstractAsyncContextManager as AsyncContextManager
+from typing import Literal
+from urllib.parse import unquote, urlsplit
 
-from httpx_oauth.clients.openid import BASE_SCOPES
-from httpx_oauth.clients.openid import OpenID
+import httpx
+from httpx_oauth.clients.openid import BASE_SCOPES, OpenID
 from httpx_oauth.exceptions import GetIdEmailError
+from httpx_oauth.oauth2 import GetAccessTokenError, OAuth2Token
+
+from onyx.server.security.models import outbound_ssrf_params
+from onyx.server.security.store import get_security_settings
+from onyx.utils.logger import format_error_for_logging, setup_logger
+from onyx.utils.url import SSRFException, SSRFGuardAsyncClient
+
+logger = setup_logger()
+
+_TOKEN_ERROR_SNIPPET_CHARS = 1000
+# RFC 6749 token error fields. Anything else in the body (or a non-JSON body)
+# can reflect request material or carry PII, so it is never logged verbatim.
+_OAUTH_ERROR_FIELDS = ("error", "error_description", "error_uri")
+
+
+def _error_body_summary(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except Exception:
+        return f"unparseable body ({len(response.content)} bytes)"
+    if not isinstance(payload, dict):
+        return f"non-object JSON body ({len(response.content)} bytes)"
+    fields = {k: payload[k] for k in _OAUTH_ERROR_FIELDS if k in payload}
+    if not fields:
+        return f"no RFC 6749 error fields (keys={sorted(payload)[:10]})"
+    return repr(fields)
+
+
+def log_token_exchange_failure(error: GetAccessTokenError) -> None:
+    """The IdP names the rejection (invalid_grant, invalid_client, ...) only in
+    the token response body, which must stay out of the client-facing error.
+    A malformed non-error response is the token payload itself, so only an
+    error body is summarized."""
+    detail = format_error_for_logging(error)
+    if error.response is not None and error.response.is_error:
+        summary = _error_body_summary(error.response)[:_TOKEN_ERROR_SNIPPET_CHARS]
+        detail = f"{detail} response={summary}"
+    logger.warning("Token exchange with the IdP failed: %s", detail)
 
 
 class OpenIDConfigurationIssuerMismatch(ValueError):
@@ -71,11 +110,13 @@ def validate_issuer_owns_config_url(
 
 
 class VerifiedEmailOpenID(OpenID):
-    """OpenID client that refuses to hand back an email the IdP has not
-    verified. An absent email_verified claim counts as unverified, since a
-    mutable, unverified email claim is exactly the nOAuth account-takeover
-    vector. A response with no email at all is passed through unchanged and
-    rejected by the login flow's existing no-email handling."""
+    """OpenID client that guards the email claim. Any present email_verified
+    value other than true is rejected, since a mutable, unverified email
+    claim is exactly the nOAuth account-takeover vector. An absent claim
+    (optional per OIDC and omitted by some IdPs such as Microsoft Entra ID)
+    is tolerated unless require_verified_email opts this provider into
+    requiring it. A response with no email at all is passed through
+    unchanged and rejected by the login flow's existing no-email handling."""
 
     def __init__(
         self,
@@ -84,6 +125,7 @@ class VerifiedEmailOpenID(OpenID):
         openid_configuration_endpoint: str,
         name: str = "openid",
         base_scopes: list[str] | None = BASE_SCOPES,
+        require_verified_email: bool = False,
     ):
         super().__init__(
             client_id,
@@ -92,8 +134,41 @@ class VerifiedEmailOpenID(OpenID):
             name=name,
             base_scopes=base_scopes,
         )
+        self.require_verified_email = require_verified_email
         validate_issuer_owns_config_url(
             self.openid_configuration.get("issuer"), openid_configuration_endpoint
+        )
+
+    async def get_authorization_url(
+        self,
+        redirect_uri: str,
+        state: str | None = None,
+        scope: list[str] | None = None,
+        code_challenge: str | None = None,
+        code_challenge_method: Literal["plain", "S256"] | None = None,
+        extras_params: dict[str, str] | None = None,
+    ) -> str:
+        """httpx-oauth always appends `?{params}`. Some IdPs advertise an
+        authorize endpoint that already has a query (Azure AD B2C: `?p=<policy>`
+        when discovered via the issuer-owned URL), so join with `&` instead."""
+        url = await super().get_authorization_url(
+            redirect_uri,
+            state=state,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            extras_params=extras_params,
+        )
+        if "?" not in self.authorize_endpoint:
+            return url
+        params = url.removeprefix(f"{self.authorize_endpoint}?")
+        return f"{self.authorize_endpoint}&{params}"
+
+    def get_httpx_client(self) -> AsyncContextManager[httpx.AsyncClient]:
+        """Token, userinfo and revocation requests reach only addresses the SSRF
+        Protection setting allows, the same bound the discovery URL is held to."""
+        return SSRFGuardAsyncClient(
+            outbound_ssrf_params(get_security_settings().ssrf_protection_level)
         )
 
     @property
@@ -102,12 +177,30 @@ class VerifiedEmailOpenID(OpenID):
         tokens or store per-provider metadata."""
         return str(self.openid_configuration["issuer"])
 
+    async def get_access_token(
+        self, code: str, redirect_uri: str, code_verifier: str | None = None
+    ) -> OAuth2Token:
+        try:
+            return await super().get_access_token(code, redirect_uri, code_verifier)
+        except SSRFException as e:
+            raise GetAccessTokenError(
+                "The token endpoint names an address Onyx does not connect to"
+            ) from e
+
     async def get_id_email(self, token: str) -> tuple[str, str | None]:
         async with self.get_httpx_client() as client:
-            response = await client.get(
-                self.openid_configuration["userinfo_endpoint"],
-                headers={**self.request_headers, "Authorization": f"Bearer {token}"},
-            )
+            try:
+                response = await client.get(
+                    self.openid_configuration["userinfo_endpoint"],
+                    headers={
+                        **self.request_headers,
+                        "Authorization": f"Bearer {token}",
+                    },
+                )
+            except SSRFException as e:
+                raise GetIdEmailError(
+                    "The userinfo endpoint names an address Onyx does not connect to"
+                ) from e
 
             if response.status_code >= 400:
                 raise GetIdEmailError(response=response)
@@ -136,10 +229,19 @@ class VerifiedEmailOpenID(OpenID):
                 raise GetIdEmailError(
                     "Userinfo 'email' was not a string", response=response
                 )
-            if email is not None and data.get("email_verified") is not True:
-                raise GetIdEmailError(
-                    "Identity provider did not mark the email as verified",
-                    response=response,
-                )
+            email_verified = data.get("email_verified")
+            if email is not None and email_verified is not True:
+                if email_verified is False:
+                    raise GetIdEmailError(
+                        "Identity provider marked the email as unverified",
+                        response=response,
+                    )
+                # Only a genuinely absent claim is tolerable. Any present
+                # value, including null or a stringly-typed one, rejects.
+                if "email_verified" in data or self.require_verified_email:
+                    raise GetIdEmailError(
+                        "Identity provider did not mark the email as verified",
+                        response=response,
+                    )
 
             return sub, email

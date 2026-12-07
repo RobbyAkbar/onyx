@@ -1,19 +1,95 @@
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import BaseModel
+
+from onyx.llm.constants import LlmProviderNames
+
+# Client-facing text for a failed streaming session. Providers must not put
+# upstream error details in `TranscriptResult.error`.
+STREAM_FAILED_ERROR = "Streaming transcription failed"
+
+
+def normalize_provider_type(value: str) -> str:
+    """Canonical provider_type used for dispatch, persistence and lookups."""
+    return value.strip().lower()
+
+
+# Voice client type -> llm_provider.provider.
+VOICE_TO_LLM_PROVIDER_TYPE: dict[str, str] = {
+    "openai": LlmProviderNames.OPENAI.value,
+    "azure": LlmProviderNames.AZURE_SPEECH.value,
+    "elevenlabs": LlmProviderNames.ELEVENLABS.value,
+    "zoom": LlmProviderNames.ZOOM_AI.value,
+}
+LLM_TO_VOICE_PROVIDER_TYPE: dict[str, str] = {
+    llm_type: voice_type for voice_type, llm_type in VOICE_TO_LLM_PROVIDER_TYPE.items()
+}
+
+# The key in llm_provider.voice_config that holds the TTS default voice. The
+# other keys are provider settings (e.g. language, stt_languages, speech_region).
+DEFAULT_VOICE_KEY = "default_voice"
+
+
+def voice_provider_type_for_llm(llm_provider_type: str) -> str | None:
+    """The voice provider type of an llm_provider.provider, None if it has none."""
+    return LLM_TO_VOICE_PROVIDER_TYPE.get(normalize_provider_type(llm_provider_type))
+
+
+def voice_settings_from_config(
+    voice_config: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """The provider settings in voice_config, without the default voice."""
+    if voice_config is None:
+        return None
+    return {k: v for k, v in voice_config.items() if k != DEFAULT_VOICE_KEY}
+
+
+def default_voice_from_config(voice_config: dict[str, Any] | None) -> str | None:
+    value = (voice_config or {}).get(DEFAULT_VOICE_KEY)
+    return value if isinstance(value, str) and value else None
 
 
 class TranscriptResult(BaseModel):
     """Result from streaming transcription."""
 
-    text: str
+    text: str = ""
     """The accumulated transcript text."""
 
     is_vad_end: bool = False
     """True if VAD detected end of speech (silence). Use for auto-send."""
+
+    error: str | None = None
+    """Sanitized provider error, if the streaming session failed."""
+
+
+class VoiceSessionPolicy(BaseModel):
+    """Limits a provider imposes on every transcription session.
+
+    Providers with an account-level concurrency quota return one from
+    ``session_policy()``. The voice routes and Redis admission apply it without
+    knowing which provider supplied it.
+    """
+
+    scope: str
+    """Key namespace shared by every row of this provider family."""
+
+    max_session_seconds: float
+    """Hard cap for one session, including provider setup and teardown."""
+
+    teardown_seconds: float
+    """Reserved out of the cap so provider close cannot outlive the session."""
+
+    tenant_concurrency_limit: int
+    user_concurrency_limit: int
+    limit_message: str
+    timeout_message: str
+
+    @property
+    def handler_seconds(self) -> float:
+        """Budget the route gives the transcription handler itself."""
+        return self.max_session_seconds - self.teardown_seconds
 
 
 class StreamingTranscriberProtocol(Protocol):
@@ -145,6 +221,18 @@ class VoiceProviderInterface(ABC):
     def supports_streaming_tts(self) -> bool:
         """Returns True if this provider supports real-time streaming TTS."""
         return False
+
+    def allows_streaming_stt_fallback(self) -> bool:
+        """Returns True when native streaming STT failures may fall back to REST."""
+        return True
+
+    def session_policy(self) -> VoiceSessionPolicy | None:
+        """Session admission and duration limits, or None when unconstrained."""
+        return None
+
+    def supports_target_uri(self) -> bool:
+        """Returns True when the provider accepts a custom api_base / target URI."""
+        return True
 
     async def create_streaming_transcriber(
         self, audio_format: str = "webm"

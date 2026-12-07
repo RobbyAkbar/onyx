@@ -1,31 +1,43 @@
 import fnmatch
 import itertools
 from collections import deque
-from collections.abc import Iterable
-from collections.abc import Iterator
-from datetime import datetime
-from datetime import timezone
-from typing import Any
-from typing import TypeVar
+from collections.abc import Iterable, Iterator
+from datetime import datetime, timezone
+from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 import gitlab
 import pytz
+import requests
 from gitlab.v4.objects import Project
 
-from onyx.configs.app_configs import GITLAB_CONNECTOR_INCLUDE_CODE_FILES
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
+from onyx.configs.app_configs import (
+    GITLAB_CONNECTOR_INCLUDE_CODE_FILES,
+    INDEX_BATCH_SIZE,
+)
 from onyx.configs.constants import DocumentSource
 from onyx.connectors.cross_connector_utils.miscellaneous_utils import time_str_to_utc
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import HierarchyNode
-from onyx.connectors.models import TextSection
+from onyx.connectors.exceptions import ConnectorValidationError
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    BasicExpertInfo,
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import (
+    connector_http_session,
+    validate_connector_url,
+)
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
+from onyx.utils.url import SSRFException
 
 T = TypeVar("T")
 
@@ -73,11 +85,7 @@ def _gitlab_datetime_to_utc(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return (
-            value.replace(tzinfo=timezone.utc)
-            if value.tzinfo is None
-            else value.astimezone(timezone.utc)
-        )
+        return datetime_to_utc(value)
     return time_str_to_utc(value)
 
 
@@ -106,7 +114,7 @@ def _convert_issue_to_document(issue: Any) -> Document:
         # NOTE: doc_created_at population not yet verified against live data
         doc_created_at=_gitlab_datetime_to_utc(issue.created_at),
         primary_owners=[get_author(issue.author)],
-        metadata={"state": issue.state, "type": issue.type if issue.type else "Issue"},
+        metadata={"state": issue.state, "type": issue.type or "Issue"},
     )
     return doc
 
@@ -138,7 +146,7 @@ def _convert_code_to_document(
         sections=[TextSection(link=file_url, text=file_content)],
         source=DocumentSource.GITLAB,
         semantic_identifier=file["name"],
-        doc_updated_at=datetime.now().replace(tzinfo=timezone.utc),
+        doc_updated_at=datetime.now(timezone.utc),
         primary_owners=[],  # Add owners if needed
         metadata={"type": "CodeFile"},
     )
@@ -148,6 +156,40 @@ def _convert_code_to_document(
 def _should_exclude(path: str) -> bool:
     """Check if a path matches any of the exclude patterns."""
     return any(fnmatch.fnmatch(path, pattern) for pattern in exclude_patterns)
+
+
+def _validate_credential_url(gitlab_url: str) -> None:
+    try:
+        _ = urlsplit(gitlab_url).port
+        validate_connector_url(gitlab_url, https_only=True)
+    except (SSRFException, ValueError) as e:
+        raise ConnectorValidationError(f"Invalid GitLab URL '{gitlab_url}': {e}") from e
+
+
+class _GitlabSession(requests.Session):
+    """Sends only to the credential's origin, so the token cannot follow a
+    redirect to another host. The SSRF guard is mounted by the caller."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__()
+        parsed = urlsplit(base_url)
+        self._host: str | None = parsed.hostname
+        self._port: int = parsed.port if parsed.port is not None else 443
+
+    def send(
+        self, request: requests.PreparedRequest, **kwargs: Any
+    ) -> requests.Response:
+        if request.url is None:
+            raise ConnectorValidationError("GitLab request has no destination")
+        parsed = urlsplit(request.url)
+        port = parsed.port if parsed.port is not None else 443
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != self._host
+            or port != self._port
+        ):
+            raise ConnectorValidationError("GitLab request changed credential origin")
+        return super().send(request, **kwargs)
 
 
 class GitlabConnector(LoadConnector, PollConnector):
@@ -171,8 +213,12 @@ class GitlabConnector(LoadConnector, PollConnector):
         self.gitlab_client: gitlab.Gitlab | None = None
 
     def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
+        gitlab_url: str = credentials["gitlab_url"].strip()
+        _validate_credential_url(gitlab_url)
         self.gitlab_client = gitlab.Gitlab(
-            credentials["gitlab_url"], private_token=credentials["gitlab_access_token"]
+            gitlab_url,
+            private_token=credentials["gitlab_access_token"],
+            session=connector_http_session(_GitlabSession(gitlab_url)),
         )
         return None
 

@@ -1,16 +1,16 @@
 from __future__ import annotations
 
-from uuid import UUID
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 
-from onyx.db.enums import SkillAccessLevel
-from onyx.db.enums import SkillSharePermission
-from onyx.server.features.skill.models import SkillPatchRequest
-from onyx.server.features.skill.models import SkillResponse
-from onyx.server.features.skill.models import SkillUserShareRequest
+from onyx.db.enums import SkillAccessLevel, SkillSharePermission
+from onyx.server.features.skill.models import (
+    SkillPatchRequest,
+    SkillResponse,
+    SkillUserShareRequest,
+)
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.skill import SkillManager
@@ -20,7 +20,7 @@ from tests.integration.common_utils.test_models import DATestUser
 
 def _assert_skill_hidden(skill_id: object, user: DATestUser) -> None:
     response = client.get(
-        f"{API_SERVER_URL}/skills/{skill_id}",
+        f"{API_SERVER_URL}/plugins/{skill_id}",
         headers=user.headers,
     )
     assert response.status_code == 404
@@ -28,7 +28,7 @@ def _assert_skill_hidden(skill_id: object, user: DATestUser) -> None:
 
 def _assert_edit_hidden(skill_id: object, user: DATestUser) -> None:
     response = client.get(
-        f"{API_SERVER_URL}/skills/custom/{skill_id}/edit",
+        f"{API_SERVER_URL}/plugins/{skill_id}/edit",
         headers=user.headers,
     )
     assert response.status_code == 404
@@ -47,7 +47,7 @@ def test_edit_fetch_returns_instructions_and_share_details(
     stranger = UserManager.create(name=f"skill_stranger_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"edit-fetch-{uuid4().hex[:6]}",
+        name=f"edit-fetch-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
 
@@ -91,8 +91,7 @@ def test_preview_returns_instructions_without_share_details(
     viewer = UserManager.create(name=f"skill_preview_viewer_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"preview-custom-{uuid4().hex[:6]}",
-        name="Preview Skill",
+        name=f"preview-custom-{uuid4().hex[:6]}",
         description="Preview description",
     )
     skill_id = _skill_id(skill)
@@ -111,7 +110,7 @@ def test_preview_returns_instructions_without_share_details(
 
     assert preview.source == "custom"
     assert preview.id == skill_id
-    assert preview.name == "Preview Skill"
+    assert preview.name == skill.name
     assert preview.description == "Preview description"
     assert preview.instructions_markdown == "Skill instructions."
     assert not hasattr(preview, "user_shares")
@@ -133,11 +132,10 @@ def test_builtin_preview_returns_instructions(basic_user: DATestUser) -> None:
 def test_patch_details_rewrites_bundle_without_changing_slug(
     basic_user: DATestUser,
 ) -> None:
-    slug = f"patch-details-{uuid4().hex[:6]}"
+    name = f"patch-details-{uuid4().hex[:6]}"
     skill = SkillManager.create_custom(
         basic_user,
-        slug=slug,
-        name="Original Name",
+        name=name,
         description="Original description",
     )
     skill_id = _skill_id(skill)
@@ -146,25 +144,24 @@ def test_patch_details_rewrites_bundle_without_changing_slug(
         skill,
         basic_user,
         SkillPatchRequest(
-            name="Updated Name",
             description="Updated description",
             instructions_markdown="# Updated instructions\n\nUse the revised workflow.",
         ),
     )
 
-    assert updated.slug == slug
-    assert updated.name == "Updated Name"
+    assert updated.name == name
+    assert updated.name == name
     assert updated.description == "Updated description"
 
     editable = SkillManager.get_editable(skill_id, basic_user)
-    assert editable.name == "Updated Name"
+    assert editable.name == name
     assert editable.description == "Updated description"
     assert editable.instructions_markdown == (
         "# Updated instructions\n\nUse the revised workflow."
     )
 
     preview = SkillManager.preview(skill_id, basic_user)
-    assert preview.name == "Updated Name"
+    assert preview.name == name
     assert preview.description == "Updated description"
     assert preview.instructions_markdown == (
         "# Updated instructions\n\nUse the revised workflow."
@@ -178,7 +175,7 @@ def test_direct_viewer_share_grants_view_not_edit(
     viewer = UserManager.create(name=f"skill_direct_viewer_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"direct-viewer-{uuid4().hex[:6]}",
+        name=f"direct-viewer-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
 
@@ -203,41 +200,41 @@ def test_direct_viewer_share_grants_view_not_edit(
     _assert_edit_hidden(skill_id, viewer)
 
 
-def test_direct_editor_share_grants_edit(
+def test_direct_share_restores_existing_enabled_preference(
     basic_user: DATestUser,
     admin_user: DATestUser,  # noqa: ARG001
 ) -> None:
-    editor = UserManager.create(name=f"skill_direct_editor_{uuid4().hex[:8]}")
+    recipient = UserManager.create(name=f"skill_recipient_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"direct-editor-{uuid4().hex[:6]}",
+        name=f"preference-restore-{uuid4().hex[:6]}",
     )
-    skill_id = _skill_id(skill)
-
-    SkillManager.share(
-        skill,
-        basic_user,
-        user_shares=[
-            SkillUserShareRequest(
-                user_id=UUID(editor.id),
-                permission=SkillSharePermission.EDITOR,
-            )
-        ],
+    share = SkillUserShareRequest(
+        user_id=UUID(recipient.id),
+        permission=SkillSharePermission.VIEWER,
     )
 
-    editable = SkillManager.get_editable(skill_id, editor)
-    assert editable.user_permission == SkillAccessLevel.EDITOR
-    assert editable.instructions_markdown == "Skill instructions."
+    SkillManager.share(skill, basic_user, user_shares=[share])
+    initially_shared = SkillManager.get_for_user(skill.id, recipient)
+    assert initially_shared.enabled is False
+    assert SkillManager.set_enabled(skill, recipient, True).enabled is True
+
+    SkillManager.share(skill, basic_user, user_shares=[])
+    _assert_skill_hidden(skill.id, recipient)
+
+    SkillManager.share(skill, basic_user, user_shares=[share])
+    reshared = SkillManager.get_for_user(skill.id, recipient)
+    assert reshared.enabled is True
 
 
-def test_org_wide_editor_permission_grants_edit(
+def test_org_wide_editor_permission_is_refused(
     basic_user: DATestUser,
     admin_user: DATestUser,  # noqa: ARG001
 ) -> None:
     other_user = UserManager.create(name=f"skill_org_editor_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"org-editor-{uuid4().hex[:6]}",
+        name=f"org-editor-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
 
@@ -247,24 +244,27 @@ def test_org_wide_editor_permission_grants_edit(
         is_public=True,
         public_permission=SkillSharePermission.VIEWER,
     )
-    assert public_viewer.public_permission is not None
     assert public_viewer.public_permission == SkillSharePermission.VIEWER
     _assert_edit_hidden(skill_id, other_user)
 
-    public_editor = SkillManager.share(
-        skill,
-        basic_user,
-        is_public=True,
-        public_permission=SkillSharePermission.EDITOR,
+    # Editors are named users and groups. The organization can only view.
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        SkillManager.share(
+            skill,
+            basic_user,
+            is_public=True,
+            public_permission=SkillSharePermission.EDITOR,
+        )
+    assert exc_info.value.response.status_code == 400
+    assert "edit access" in exc_info.value.response.json()["detail"]
+    assert (
+        SkillManager.get_for_user(str(skill_id), basic_user).public_permission
+        == SkillSharePermission.VIEWER
     )
-
-    assert public_editor.public_permission is not None
-    assert public_editor.public_permission == SkillSharePermission.EDITOR
-    editable = SkillManager.get_editable(skill_id, other_user)
-    assert editable.user_permission == SkillAccessLevel.EDITOR
+    _assert_edit_hidden(skill_id, other_user)
 
 
-def test_switching_from_org_wide_to_scoped_share_removes_org_visibility(
+def test_published_skill_cannot_be_made_private(
     basic_user: DATestUser,
     admin_user: DATestUser,  # noqa: ARG001
 ) -> None:
@@ -272,29 +272,31 @@ def test_switching_from_org_wide_to_scoped_share_removes_org_visibility(
     unshared_user = UserManager.create(name=f"skill_unscoped_user_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"scoped-share-{uuid4().hex[:6]}",
+        name=f"scoped-share-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
 
     SkillManager.share(skill, basic_user, is_public=True)
     assert SkillManager.get_for_user(str(skill_id), unshared_user).id == skill_id
 
-    scoped = SkillManager.share(
-        skill,
-        basic_user,
-        is_public=False,
-        user_shares=[
-            SkillUserShareRequest(
-                user_id=UUID(shared_user.id),
-                permission=SkillSharePermission.VIEWER,
-            )
-        ],
-    )
-
-    assert scoped.public_permission is None
-    assert [str(share.user.id) for share in scoped.user_shares] == [shared_user.id]
-    assert SkillManager.get_for_user(str(skill_id), shared_user).id == skill_id
-    _assert_skill_hidden(skill_id, unshared_user)
+    # Publishing is one-way. The whole request is refused, shares included.
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        SkillManager.share(
+            skill,
+            basic_user,
+            is_public=False,
+            user_shares=[
+                SkillUserShareRequest(
+                    user_id=UUID(shared_user.id),
+                    permission=SkillSharePermission.VIEWER,
+                )
+            ],
+        )
+    assert exc_info.value.response.status_code == 400
+    assert "cannot be made private" in exc_info.value.response.json()["detail"]
+    after = SkillManager.get_for_user(str(skill_id), basic_user)
+    assert after.public_permission == SkillSharePermission.VIEWER
+    assert SkillManager.get_for_user(str(skill_id), unshared_user).id == skill_id
 
 
 def test_owner_transfer_demotes_previous_owner_and_promotes_new_owner(
@@ -304,7 +306,7 @@ def test_owner_transfer_demotes_previous_owner_and_promotes_new_owner(
     new_owner = UserManager.create(name=f"skill_new_owner_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"transfer-owner-{uuid4().hex[:6]}",
+        name=f"transfer-owner-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
     SkillManager.share(
@@ -335,6 +337,7 @@ def test_owner_transfer_demotes_previous_owner_and_promotes_new_owner(
     new_owner_response = SkillManager.get_for_user(str(skill_id), new_owner)
     assert new_owner_response.author_user_id == UUID(new_owner.id)
     assert new_owner_response.user_permission == SkillAccessLevel.OWNER
+    assert new_owner_response.enabled is False
 
 
 @pytest.mark.parametrize(
@@ -350,7 +353,7 @@ def test_sharee_cannot_transfer_ownership(
     target = UserManager.create(name=f"skill_transfer_target_{uuid4().hex[:8]}")
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"transfer-deny-{permission.lower()}-{uuid4().hex[:6]}",
+        name=f"transfer-deny-{permission.lower()}-{uuid4().hex[:6]}",
     )
     SkillManager.share(
         skill,
@@ -380,12 +383,12 @@ def test_transfer_rejects_missing_and_inactive_targets(
     )
     skill = SkillManager.create_custom(
         basic_user,
-        slug=f"transfer-target-{uuid4().hex[:6]}",
+        name=f"transfer-target-{uuid4().hex[:6]}",
     )
     skill_id = _skill_id(skill)
 
     missing_response = client.post(
-        f"{API_SERVER_URL}/skills/custom/{skill_id}/transfer-ownership",
+        f"{API_SERVER_URL}/plugins/{skill_id}/transfer-ownership",
         json={"new_owner_user_id": str(uuid4())},
         headers=basic_user.headers,
     )
@@ -404,7 +407,7 @@ def test_admin_transfers_vacant_skill_but_not_owned_skill(
     target = UserManager.create(name=f"skill_admin_target_{uuid4().hex[:8]}")
     owned_skill = SkillManager.create_custom(
         owner,
-        slug=f"admin-owned-transfer-{uuid4().hex[:6]}",
+        name=f"admin-owned-transfer-{uuid4().hex[:6]}",
     )
     owned_skill_id = _skill_id(owned_skill)
 

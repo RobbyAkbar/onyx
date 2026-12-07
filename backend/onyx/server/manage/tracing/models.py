@@ -1,7 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from shared_configs.enums import TracingProviderType
 
@@ -14,6 +13,9 @@ class TracingProviderView(BaseModel):
     enabled: bool
     config: dict[str, str] = Field(default_factory=dict)
     masked_api_key: str | None = None
+    # Env vars configure the provider. A DB row overrides them, and removing
+    # the row makes them apply again.
+    env_configured: bool = False
 
 
 class TracingProviderUpsertRequest(BaseModel):

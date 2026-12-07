@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import base64
 import binascii
-from email import message_from_bytes
-from email import policy
+from email import message_from_bytes, policy
 from email.message import EmailMessage
-from email.utils import formataddr
-from email.utils import getaddresses
-from typing import Any
-from typing import Protocol
+from email.utils import formataddr, getaddresses
+from typing import Any, Protocol
 
 
 class PayloadDecoder(Protocol):
@@ -87,6 +84,10 @@ def _summarize_message(message: EmailMessage) -> dict[str, Any]:
         summary["subject"] = str(subject)
     if body := _plain_body(message):
         summary["body"] = body
+    # The recipient may see the HTML version, so show it when it differs.
+    html = _part_text(message, "html")
+    if html and html != body:
+        summary["html_body"] = html
     if attachments := _attachments(message):
         summary["attachments"] = attachments
     return summary
@@ -105,7 +106,12 @@ def _addresses(values: list[Any] | None) -> list[str]:
 
 def _plain_body(message: EmailMessage) -> str:
     """The message's text body, preferring plaintext over HTML."""
-    body_part = message.get_body(preferencelist=("plain", "html"))
+    return _part_text(message, "plain", "html")
+
+
+def _part_text(message: EmailMessage, *kinds: str) -> str:
+    """The text of the message's first body part of ``kinds``."""
+    body_part = message.get_body(preferencelist=kinds)
     if body_part is None:
         return ""
     try:

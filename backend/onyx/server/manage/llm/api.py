@@ -1,127 +1,205 @@
 from collections import defaultdict
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 
 import boto3
 import botocore.session
 import httpx
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError
-from botocore.exceptions import ClientError
-from botocore.exceptions import NoCredentialsError
-from botocore.tokens import FrozenAuthToken
-from botocore.tokens import TokenProviderChain
-from fastapi import APIRouter
-from fastapi import Depends
-from fastapi import Query
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
+from botocore.tokens import FrozenAuthToken, TokenProviderChain
+from fastapi import APIRouter, Depends, Query
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from onyx.auth.permissions import require_permission
-from onyx.auth.schemas import UserRole
-from onyx.auth.users import current_chat_accessible_user
+from onyx.auth.permissions import has_global_permission, require_permission
+from onyx.auth.users import current_chat_accessible_user, scope_exempt
 from onyx.db.engine.sql_engine import get_session
-from onyx.db.enums import LLMModelFlowType
-from onyx.db.enums import Permission
-from onyx.db.llm import can_user_access_llm_provider
-from onyx.db.llm import fetch_default_llm_model
-from onyx.db.llm import fetch_default_vision_model
-from onyx.db.llm import fetch_existing_llm_provider_by_id
-from onyx.db.llm import fetch_existing_llm_providers
-from onyx.db.llm import fetch_existing_models
-from onyx.db.llm import fetch_model_configuration_by_id
-from onyx.db.llm import fetch_persona_with_groups
-from onyx.db.llm import fetch_user_group_ids
-from onyx.db.llm import remove_llm_provider
-from onyx.db.llm import sync_model_configurations
-from onyx.db.llm import update_default_provider
-from onyx.db.llm import update_default_vision_provider
-from onyx.db.llm import upsert_llm_provider
-from onyx.db.llm import validate_persona_ids_exist
-from onyx.db.models import Persona
-from onyx.db.models import User
+from onyx.db.enums import LLMModelFlowType, LLMProviderPurpose, ModelRole, Permission
+from onyx.db.llm import (
+    ModelConfigurationWindow,
+    apply_default_changes__no_commit,
+    can_user_access_llm_provider,
+    clear_role,
+    fetch_existing_llm_provider_by_id,
+    fetch_existing_llm_providers,
+    fetch_existing_models,
+    fetch_llm_providers_with_router_models,
+    fetch_model_configuration_by_id,
+    fetch_model_configurations_page,
+    fetch_persona_with_groups,
+    fetch_role_model,
+    fetch_user_group_ids,
+    mark_model_configuration_visible,
+    remove_llm_provider,
+    require_router_model_configuration,
+    resolve_upsert_purpose,
+    set_role_model,
+    sync_model_configurations,
+    update_default_vision_provider,
+    upsert_decision_provider,
+    upsert_llm_provider,
+    validate_persona_ids_exist,
+)
+from onyx.db.models import LLMProvider as LLMProviderModel
+from onyx.db.models import ModelConfiguration, Persona, User
 from onyx.db.persona import user_can_access_persona
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError
-from onyx.llm.constants import LlmProviderNames
-from onyx.llm.constants import PROVIDER_DISPLAY_NAMES
-from onyx.llm.constants import WELL_KNOWN_PROVIDER_NAMES
-from onyx.llm.factory import get_default_llm
-from onyx.llm.factory import get_llm
-from onyx.llm.factory import get_max_input_tokens_from_llm_provider
-from onyx.llm.utils import get_bedrock_token_limit
-from onyx.llm.utils import get_llm_contextual_cost
-from onyx.llm.utils import is_sensitive_custom_config_key
-from onyx.llm.utils import litellm_thinks_model_supports_image_input
-from onyx.llm.utils import test_llm
+from onyx.llm.api_surfaces import SURFACE_SELECTION_CONFIG_KEYS
+from onyx.llm.constants import (
+    AUTO_UPDATE_PROVIDERS,
+    PROVIDER_DISPLAY_NAMES,
+    VOICE_ONLY_PROVIDER_NAMES,
+    WELL_KNOWN_PROVIDER_NAMES,
+    LlmProviderNames,
+)
+from onyx.llm.custom_config_mapping import map_custom_config_to_model_kwargs
+from onyx.llm.decisions.factory import build_decision_client
+from onyx.llm.decisions.models import (
+    DecisionProvider,
+    DecisionRequest,
+    PredicateQuestion,
+)
+from onyx.llm.factory import (
+    get_default_llm,
+    get_llm,
+    get_max_input_tokens_from_llm_provider,
+)
+from onyx.llm.model_capabilities import (
+    catalog_model_supports_image_input,
+    get_bedrock_token_limit,
+    model_is_reasoning_model,
+)
+from onyx.llm.model_catalog import (
+    model_supports_chat,
+    model_supports_decisions,
+    model_supports_stt,
+    model_supports_tts,
+    voice_catalog_model,
+)
+from onyx.llm.utils import (
+    get_llm_contextual_cost,
+    is_sensitive_custom_config_key,
+    test_llm,
+)
 from onyx.llm.well_known_providers.auto_update_service import (
     fetch_llm_recommendations_from_github,
+    reset_seen_catalog,
 )
-from onyx.llm.well_known_providers.constants import LM_STUDIO_API_KEY_CONFIG_KEY
-from onyx.llm.well_known_providers.constants import VERTEX_AUTH_METHOD_KWARG
-from onyx.llm.well_known_providers.constants import VERTEX_AUTH_METHOD_SERVICE_ACCOUNT
-from onyx.llm.well_known_providers.constants import VERTEX_AUTH_METHOD_WORKLOAD_IDENTITY
-from onyx.llm.well_known_providers.constants import VERTEX_CREDENTIALS_FILE_KWARG
-from onyx.llm.well_known_providers.constants import VERTEX_PROJECT_KWARG
-from onyx.llm.well_known_providers.llm_provider_options import (
-    fetch_available_well_known_llms,
+from onyx.llm.well_known_providers.constants import (
+    AWS_EXTERNAL_ID_KWARG,
+    AWS_EXTERNAL_ID_KWARG_ENV_VAR_FORMAT,
+    AWS_ROLE_NAME_KWARG,
+    AWS_ROLE_NAME_KWARG_ENV_VAR_FORMAT,
+    LM_STUDIO_API_KEY_CONFIG_KEY,
+    VERCEL_AI_GATEWAY_DEFAULT_API_BASE,
+    VERTEX_AUTH_METHOD_KWARG,
+    VERTEX_AUTH_METHOD_SERVICE_ACCOUNT,
+    VERTEX_AUTH_METHOD_WORKLOAD_IDENTITY,
+    VERTEX_CREDENTIALS_FILE_KWARG,
+    VERTEX_PROJECT_KWARG,
 )
 from onyx.llm.well_known_providers.llm_provider_options import (
     WellKnownLLMProviderDescriptor,
+    fetch_available_well_known_llms,
 )
-from onyx.server.manage.llm.models import BedrockFinalModelResponse
-from onyx.server.manage.llm.models import BedrockModelsRequest
-from onyx.server.manage.llm.models import BifrostFinalModelResponse
-from onyx.server.manage.llm.models import BifrostModelsRequest
-from onyx.server.manage.llm.models import CustomProviderOption
-from onyx.server.manage.llm.models import DefaultModel
-from onyx.server.manage.llm.models import LitellmFinalModelResponse
-from onyx.server.manage.llm.models import LitellmModelDetails
-from onyx.server.manage.llm.models import LitellmModelsRequest
-from onyx.server.manage.llm.models import LLMCost
-from onyx.server.manage.llm.models import LLMProviderDescriptor
-from onyx.server.manage.llm.models import LLMProviderResponse
-from onyx.server.manage.llm.models import LLMProviderUpsertRequest
-from onyx.server.manage.llm.models import LLMProviderView
-from onyx.server.manage.llm.models import LMStudioFinalModelResponse
-from onyx.server.manage.llm.models import LMStudioModelsRequest
-from onyx.server.manage.llm.models import ModelConfigurationUpsertRequest
-from onyx.server.manage.llm.models import NebiusTokenfactoryFinalModelResponse
-from onyx.server.manage.llm.models import NebiusTokenfactoryModelsRequest
-from onyx.server.manage.llm.models import OllamaFinalModelResponse
-from onyx.server.manage.llm.models import OllamaModelDetails
-from onyx.server.manage.llm.models import OllamaModelsRequest
-from onyx.server.manage.llm.models import OpenAICompatibleFinalModelResponse
-from onyx.server.manage.llm.models import OpenAICompatibleModelsRequest
-from onyx.server.manage.llm.models import OpenRouterFinalModelResponse
-from onyx.server.manage.llm.models import OpenRouterModelDetails
-from onyx.server.manage.llm.models import OpenRouterModelsRequest
-from onyx.server.manage.llm.models import SyncModelEntry
-from onyx.server.manage.llm.models import TestLLMRequest
-from onyx.server.manage.llm.models import VisionProviderResponse
-from onyx.server.manage.llm.provider_cache import cache_provider_listing
-from onyx.server.manage.llm.provider_cache import get_cached_provider_listing
-from onyx.server.manage.llm.provider_cache import invalidate_provider_listing_cache
-from onyx.server.manage.llm.utils import generate_bedrock_display_name
-from onyx.server.manage.llm.utils import generate_ollama_display_name
-from onyx.server.manage.llm.utils import infer_vision_support
-from onyx.server.manage.llm.utils import is_embedding_model
-from onyx.server.manage.llm.utils import is_reasoning_model
-from onyx.server.manage.llm.utils import is_valid_bedrock_model
-from onyx.server.manage.llm.utils import ModelMetadata
-from onyx.server.manage.llm.utils import strip_openrouter_vendor_prefix
-from onyx.utils.audit import actor_from_user
-from onyx.utils.audit import AuditAction
-from onyx.utils.audit import AuditOutcome
-from onyx.utils.audit import emit_audit_event
+from onyx.llm.well_known_providers.typesafe import (
+    fetch_typesafe_models,
+)
+from onyx.server.manage.llm.models import (
+    BedrockFinalModelResponse,
+    BedrockModelsRequest,
+    BifrostFinalModelResponse,
+    BifrostModelsRequest,
+    CustomProviderOption,
+    DecisionProviderConnection,
+    DecisionProviderUpsertRequest,
+    DefaultModel,
+    DefaultModelChanges,
+    LitellmFinalModelResponse,
+    LitellmModelDetails,
+    LitellmModelsRequest,
+    LLMCost,
+    LLMProviderDescriptor,
+    LLMProviderResponse,
+    LLMProviderUpsertRequest,
+    LLMProviderView,
+    LMStudioFinalModelResponse,
+    LMStudioModelsRequest,
+    ModelConfigurationPage,
+    ModelConfigurationUpsertRequest,
+    ModelRoutingUpdateRequest,
+    NebiusTokenfactoryFinalModelResponse,
+    NebiusTokenfactoryModelsRequest,
+    OllamaFinalModelResponse,
+    OllamaModelDetails,
+    OllamaModelsRequest,
+    OpenAICompatibleFinalModelResponse,
+    OpenAICompatibleModelsRequest,
+    OpenRouterFinalModelResponse,
+    OpenRouterModelDetails,
+    OpenRouterModelsRequest,
+    PortkeyFinalModelResponse,
+    PortkeyModelsRequest,
+    SyncModelEntry,
+    TestDecisionProviderRequest,
+    TestLLMRequest,
+    TypeSafeModelsRequest,
+    VercelAIGatewayFinalModelResponse,
+    VercelAIGatewayModelsRequest,
+    VisionProviderResponse,
+    VoiceOption,
+)
+from onyx.server.manage.llm.provider_cache import (
+    cache_provider_listing,
+    get_cached_provider_listing,
+    invalidate_provider_listing_cache,
+)
+from onyx.server.manage.llm.utils import (
+    ModelMetadata,
+    generate_bedrock_display_name,
+    generate_ollama_display_name,
+    is_non_chat_model,
+    is_reasoning_model,
+    is_valid_bedrock_model,
+    lm_studio_capability_enabled,
+    strip_openrouter_vendor_prefix,
+)
+from onyx.server.playground import PlaygroundRestrictedFeature, restrict_in_playground
+from onyx.server.security.models import (
+    configured_server_ssrf_params,
+    validate_provider_base_url,
+)
+from onyx.server.settings.models import Settings
+from onyx.server.settings.store import (
+    load_settings,
+    settings_write_lock,
+    store_settings,
+)
+from onyx.tracing.flows import LLMFlow
+from onyx.utils.audit import (
+    AuditAction,
+    AuditOutcome,
+    actor_from_user,
+    emit_audit_event,
+)
 from onyx.utils.encryption import mask_string as mask_with_ellipsis
 from onyx.utils.logger import setup_logger
+from onyx.utils.threadpool_concurrency import run_async_sync_no_cancel
+from onyx.utils.url import SSRFException, SSRFGuardClient
+from onyx.voice.factory import build_transient_voice_provider, get_voice_provider
+from onyx.voice.interface import voice_provider_type_for_llm
 from shared_configs.configs import MULTI_TENANT
 
 logger = setup_logger()
 
-admin_router = APIRouter(prefix="/admin/llm")
+admin_router = APIRouter(
+    prefix="/admin/llm",
+    dependencies=[
+        Depends(restrict_in_playground(PlaygroundRestrictedFeature.LLM_PROVIDERS))
+    ],
+)
 basic_router = APIRouter(prefix="/llm")
 
 
@@ -305,16 +383,91 @@ def _validate_llm_provider_change(
     normalized_existing_api_base = existing_api_base or None
     normalized_new_api_base = new_api_base or None
 
+    # Surface-mode keys only pick a path on the same api_base and cannot
+    # redirect the stored key, so they must not force key re-entry.
+    def _without_surface_keys(config: dict[str, str] | None) -> dict[str, str]:
+        return {
+            k: v
+            for k, v in (config or {}).items()
+            if k not in SURFACE_SELECTION_CONFIG_KEYS
+        }
+
     api_base_changed = normalized_new_api_base != normalized_existing_api_base
-    custom_config_changed = (
-        new_custom_config and new_custom_config != existing_custom_config
-    )
+    # Gate on the raw config (empty submissions are never persisted); compare
+    # stripped dicts so dropping stored non-surface entries is still rejected.
+    custom_config_changed = bool(new_custom_config) and _without_surface_keys(
+        new_custom_config
+    ) != _without_surface_keys(existing_custom_config)
 
     if api_base_changed or custom_config_changed:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
             "API base and/or custom config cannot be changed without changing the API key",
         )
+
+
+_BEDROCK_ASSUME_ROLE_CONFIG_KEYS = frozenset(
+    {
+        AWS_ROLE_NAME_KWARG,
+        AWS_ROLE_NAME_KWARG_ENV_VAR_FORMAT,
+        AWS_EXTERNAL_ID_KWARG,
+        AWS_EXTERNAL_ID_KWARG_ENV_VAR_FORMAT,
+    }
+)
+_ASSUME_ROLE_MULTI_TENANT_ERROR = (
+    "Assuming an AWS role is not supported in multi-tenant deployments."
+)
+
+
+def _reject_assume_role_in_multi_tenant(custom_config: dict[str, str] | None) -> None:
+    """Block cross-account role assumption on cloud.
+
+    The assumed role would be reached through the shared server identity, so
+    any tenant could assume roles that trust it.
+    """
+    if not MULTI_TENANT or not custom_config:
+        return
+    if any(custom_config.get(key) for key in _BEDROCK_ASSUME_ROLE_CONFIG_KEYS):
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, _ASSUME_ROLE_MULTI_TENANT_ERROR)
+
+
+def _validate_llm_base_urls(
+    provider: str, api_base: str | None, custom_config: dict[str, str] | None
+) -> None:
+    """Check the provider's base URL and the one its custom config supplies
+    when ``api_base`` is unset, since either can become the LiteLLM endpoint."""
+    validate_provider_base_url(api_base, field="API base URL")
+    configured_base = map_custom_config_to_model_kwargs(
+        model_provider=provider,
+        custom_config=custom_config,
+        api_key=None,
+        api_base=api_base,
+    ).model_kwargs.get("api_base")
+    validate_provider_base_url(configured_base, field="custom config API base")
+
+
+def _assume_bedrock_role(
+    base_session: boto3.Session,
+    role_arn: str,
+    external_id: str | None,
+    region_name: str,
+) -> boto3.Session:
+    """Return a session for *role_arn*, assumed with *base_session* credentials."""
+    assume_role_kwargs: dict[str, Any] = {
+        "RoleArn": role_arn,
+        "RoleSessionName": "onyx-bedrock-model-fetch",
+    }
+    if external_id:
+        assume_role_kwargs["ExternalId"] = external_id
+    credentials = base_session.client("sts", region_name=region_name).assume_role(
+        **assume_role_kwargs
+    )["Credentials"]
+    return boto3.Session(
+        aws_access_key_id=credentials["AccessKeyId"],
+        aws_secret_access_key=credentials["SecretAccessKey"],
+        aws_session_token=credentials["SessionToken"],
+        region_name=region_name,
+    )
 
 
 def _validate_and_normalize_vertex_auth(
@@ -369,13 +522,15 @@ def _validate_and_normalize_vertex_auth(
 
 @admin_router.get("/custom-provider-names")
 def fetch_custom_provider_names(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
 ) -> list[CustomProviderOption]:
     """Returns the sorted list of LiteLLM provider names that can be used
     with the custom provider modal (i.e. everything that is not already
     covered by a well-known provider modal)."""
     import litellm
 
+    # models_by_provider is the litellm *call-path* provider registry — which
+    # providers litellm can route a completion to — not the model price table.
     well_known = {p.value for p in WELL_KNOWN_PROVIDER_NAMES}
     return sorted(
         (
@@ -383,7 +538,7 @@ def fetch_custom_provider_names(
                 value=name,
                 label=PROVIDER_DISPLAY_NAMES.get(name, name.replace("_", " ").title()),
             )
-            for name in litellm.models_by_provider.keys()
+            for name in set(litellm.models_by_provider) | {"typesafe"}
             if name not in well_known
         ),
         key=lambda o: o.label.lower(),
@@ -392,7 +547,7 @@ def fetch_custom_provider_names(
 
 @admin_router.get("/built-in/options")
 def fetch_llm_options(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
 ) -> list[WellKnownLLMProviderDescriptor]:
     return fetch_available_well_known_llms()
 
@@ -400,7 +555,7 @@ def fetch_llm_options(
 @admin_router.get("/built-in/options/{provider_name}")
 def fetch_llm_provider_options(
     provider_name: str,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
 ) -> WellKnownLLMProviderDescriptor:
     well_known_llms = fetch_available_well_known_llms()
     for well_known_llm in well_known_llms:
@@ -409,10 +564,169 @@ def fetch_llm_provider_options(
     raise OnyxError(OnyxErrorCode.NOT_FOUND, f"Provider {provider_name} not found")
 
 
+VOICE_CONNECTION_TEST_FAILURE_MESSAGE = (
+    "Connection test failed. Please verify your credentials and settings."
+)
+_DECISION_CHECK_REQUEST = DecisionRequest(
+    input="The sky is blue.",
+    questions=[
+        PredicateQuestion(name="check", instructions="Does the input mention the sky?")
+    ],
+)
+
+
+def _stored_secret(provider: LLMProviderModel | None) -> str | None:
+    if provider is None or provider.api_secret is None:
+        return None
+    return provider.api_secret.get_value(apply_mask=False)
+
+
+def _validate_zoom_provider(
+    *,
+    provider: str,
+    api_key: str | None,
+    api_secret: str | None,
+    api_base: str | None,
+    custom_config: dict[str, str] | None,
+) -> None:
+    """One Zoom provider holds the Zoom key and secret that Zoom Scribe and
+    Zoom Decisions sign with."""
+    if provider != LlmProviderNames.ZOOM_AI:
+        return
+    if api_base or custom_config:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Zoom AI Services uses its fixed hosted endpoint and does not accept custom configuration",
+        )
+    if not (api_key or "").strip() or not (api_secret or "").strip():
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Zoom AI Services requires an API key and an API secret",
+        )
+
+
+def _validate_voice_target_uri(provider: str, api_base: str | None) -> None:
+    """A voice-only provider's api_base is its target URI; refuse one its
+    voice client cannot use."""
+    if provider not in VOICE_ONLY_PROVIDER_NAMES or not api_base:
+        return
+    validate_provider_base_url(api_base, field="target URI")
+    try:
+        client = get_voice_provider(
+            build_transient_voice_provider(provider_type=provider, api_base=api_base)
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    if not client.supports_target_uri():
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "This voice provider does not support a target URI.",
+        )
+
+
+def _validate_voice_config(
+    *,
+    provider: str,
+    api_key: str | None,
+    api_secret: str | None,
+    api_base: str | None,
+    voice_config: dict[str, Any] | None,
+) -> None:
+    """Build the voice client with the settings being saved, so settings it
+    refuses (such as two Azure locales of one language) are not stored."""
+    if not voice_config or voice_provider_type_for_llm(provider) is None:
+        return
+    try:
+        get_voice_provider(
+            build_transient_voice_provider(
+                provider_type=provider,
+                api_key=api_key,
+                api_secret=api_secret,
+                api_base=api_base,
+                voice_config=voice_config,
+            )
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+
+
+def _is_voice_test(
+    provider: str, model: str, purpose: LLMProviderPurpose | None
+) -> bool:
+    """A voice row's models, custom names included, test as voice models."""
+    return (
+        purpose == LLMProviderPurpose.VOICE
+        or provider == LlmProviderNames.ZOOM_AI
+        or provider in VOICE_ONLY_PROVIDER_NAMES
+        or voice_catalog_model(provider, model) is not None
+    )
+
+
+def _test_voice_connection(
+    *,
+    provider: str,
+    model: str,
+    api_key: str | None,
+    api_secret: str | None,
+    api_base: str | None,
+    voice_config: dict[str, Any] | None,
+) -> None:
+    """Test a voice provider's credentials with a real call: Zoom's decision
+    check for a Zoom decision model, otherwise the voice client's own."""
+    if provider == LlmProviderNames.ZOOM_AI and model_supports_decisions(
+        provider, model
+    ):
+        try:
+            build_decision_client(
+                provider=provider,
+                model=model,
+                api_key=api_key,
+                api_secret=api_secret,
+            ).decide(_DECISION_CHECK_REQUEST, flow=LLMFlow.MODEL_VALIDATION)
+        except (httpx.HTTPError, ValueError) as error:
+            logger.warning("Zoom decision connection test failed")
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Decision model validation failed. Check the provider credentials and model.",
+            ) from error
+        return
+
+    _validate_voice_target_uri(provider, api_base)
+    is_tts = model_supports_tts(provider, model)
+    try:
+        client = get_voice_provider(
+            build_transient_voice_provider(
+                provider_type=provider,
+                api_key=api_key,
+                api_secret=api_secret,
+                api_base=api_base,
+                voice_config=voice_config,
+            ),
+            stt_model=model if model_supports_stt(provider, model) else None,
+            tts_model=model if is_tts else None,
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    if is_tts and not client.get_available_tts_models():
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Voice provider does not support text-to-speech.",
+        )
+    try:
+        run_async_sync_no_cancel(client.validate_credentials())
+    except Exception as e:
+        logger.warning("Voice provider connection test failed")
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, VOICE_CONNECTION_TEST_FAILURE_MESSAGE
+        ) from e
+
+
 @admin_router.post("/test")
 def test_llm_configuration(
     test_llm_request: TestLLMRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    user: User = Depends(  # noqa: ARG001 - the permission gate; callers name it
+        require_permission(Permission.MANAGE_LLMS)
+    ),
     db_session: Session = Depends(get_session),
 ) -> None:
     """Test LLM configuration settings"""
@@ -421,16 +735,25 @@ def test_llm_configuration(
 
     test_api_key = test_llm_request.api_key
     test_custom_config = test_llm_request.custom_config
+    existing_provider = None
     if test_llm_request.id:
         existing_provider = fetch_existing_llm_provider_by_id(
             id=test_llm_request.id, db_session=db_session
         )
+        if (
+            existing_provider
+            and existing_provider.provider != test_llm_request.provider
+        ):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "The test provider must match the saved provider",
+            )
         if existing_provider:
             test_custom_config = _restore_masked_custom_config_values(
                 existing_custom_config=existing_provider.custom_config,
                 new_custom_config=test_custom_config,
             )
-        # if an API key is not provided, use the existing provider's API key
+        # if an API key is not provided, use the existing provider's API key.
         if existing_provider and not test_llm_request.api_key_changed:
             _validate_llm_provider_change(
                 existing_api_base=existing_provider.api_base,
@@ -447,10 +770,49 @@ def test_llm_configuration(
         if existing_provider and not test_llm_request.custom_config_changed:
             test_custom_config = existing_provider.custom_config
 
+    test_api_secret = test_llm_request.api_secret
+    if existing_provider and not test_llm_request.api_secret_changed:
+        test_api_secret = _stored_secret(existing_provider)
+    test_voice_config = (
+        test_llm_request.voice_config
+        if "voice_config" in test_llm_request.model_fields_set or not existing_provider
+        else existing_provider.voice_config
+    )
+    _validate_zoom_provider(
+        provider=test_llm_request.provider,
+        api_key=test_api_key,
+        api_secret=test_api_secret,
+        api_base=test_llm_request.api_base,
+        custom_config=test_custom_config,
+    )
+
     test_custom_config = _validate_and_normalize_vertex_auth(
         provider=test_llm_request.provider,
         custom_config=test_custom_config,
     )
+    _reject_assume_role_in_multi_tenant(test_custom_config)
+    _validate_llm_base_urls(
+        test_llm_request.provider, test_llm_request.api_base, test_custom_config
+    )
+
+    test_purpose = test_llm_request.purpose or (
+        existing_provider.purpose if existing_provider else None
+    )
+    if _is_voice_test(test_llm_request.provider, test_llm_request.model, test_purpose):
+        _test_voice_connection(
+            provider=test_llm_request.provider,
+            model=test_llm_request.model,
+            api_key=test_api_key,
+            api_secret=test_api_secret,
+            api_base=test_llm_request.api_base,
+            voice_config=test_voice_config,
+        )
+        return
+
+    if not model_supports_chat(test_llm_request.provider, test_llm_request.model):
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, "The selected model does not support chat"
+        )
 
     # For this "testing" workflow, we do *not* need the actual `max_input_tokens`.
     # Therefore, instead of performing additional, more complex logic, we just use a dummy value
@@ -475,7 +837,7 @@ def test_llm_configuration(
 
 @admin_router.post("/test/default")
 def test_default_provider(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
 ) -> None:
     try:
         llm = get_default_llm()
@@ -491,20 +853,70 @@ def test_default_provider(
 @admin_router.get("/provider")
 def list_llm_providers(
     include_image_gen: bool = Query(False),
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    page_models: bool = Query(
+        False,
+        description="Return each provider's first page of models plus the "
+        "workspace defaults, with next_model_configuration_offset, instead of "
+        "every model",
+    ),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> LLMProviderResponse[LLMProviderView]:
     start_time = datetime.now(timezone.utc)
     logger.debug("Starting to fetch LLM providers")
 
-    llm_provider_list: list[LLMProviderView] = []
-    for llm_provider_model in fetch_existing_llm_providers(
+    providers = fetch_existing_llm_providers(
         db_session=db_session,
         flow_type_filter=[],
         exclude_image_generation_providers=not include_image_gen,
-    ):
+        include_model_configurations=not page_models,
+        include_voice_only=True,
+    )
+    default_text_model = fetch_role_model(db_session, ModelRole.CHAT)
+    default_vision_model = fetch_role_model(db_session, ModelRole.IMAGE_PROCESSING)
+    default_chat_naming_model = fetch_role_model(db_session, ModelRole.CHAT_NAMING)
+    default_search_selection_model = fetch_role_model(
+        db_session, ModelRole.SEARCH_SELECTION
+    )
+    default_stt_model = fetch_role_model(db_session, ModelRole.STT)
+    default_tts_model = fetch_role_model(db_session, ModelRole.TTS)
+    # page_models is opt-in: the admin UI takes one page per provider plus the
+    # defaults, callers that omit it still get every model.
+    windows = (
+        _page_model_windows(
+            db_session,
+            providers,
+            [
+                default_text_model,
+                default_vision_model,
+                default_chat_naming_model,
+                default_search_selection_model,
+                default_stt_model,
+                default_tts_model,
+            ],
+        )
+        if page_models
+        else None
+    )
+
+    llm_provider_list: list[LLMProviderView] = []
+    for llm_provider_model in providers:
         from_model_start = datetime.now(timezone.utc)
-        full_llm_provider = LLMProviderView.from_model(llm_provider_model)
+        if windows is None:
+            full_llm_provider = LLMProviderView.from_model(
+                llm_provider_model,
+                include_image_generation_models=include_image_gen,
+                include_voice_models=True,
+            )
+        else:
+            window = windows[llm_provider_model.id]
+            full_llm_provider = LLMProviderView.from_model(
+                llm_provider_model,
+                model_configurations=window.model_configurations,
+                next_model_configuration_offset=window.next_offset,
+                include_image_generation_models=include_image_gen,
+                include_voice_models=True,
+            )
         from_model_end = datetime.now(timezone.utc)
         from_model_duration = (from_model_end - from_model_start).total_seconds()
         logger.debug(
@@ -523,13 +935,319 @@ def list_llm_providers(
 
     return LLMProviderResponse[LLMProviderView].from_models(
         providers=llm_provider_list,
-        default_text=DefaultModel.from_model_config(
-            fetch_default_llm_model(db_session)
+        default_text=DefaultModel.from_model_config(default_text_model),
+        default_vision=DefaultModel.from_model_config(default_vision_model),
+        default_chat_naming=DefaultModel.from_model_config(default_chat_naming_model),
+        default_search_selection=DefaultModel.from_model_config(
+            default_search_selection_model
         ),
-        default_vision=DefaultModel.from_model_config(
-            fetch_default_vision_model(db_session)
-        ),
+        default_stt=DefaultModel.from_model_config(default_stt_model),
+        default_tts=DefaultModel.from_model_config(default_tts_model),
     )
+
+
+@admin_router.get("/provider/{provider_id}")
+def get_llm_provider(
+    provider_id: int,
+    include_image_gen: bool = Query(False),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> LLMProviderView:
+    """Read one provider without listing (and decrypting) every provider."""
+    llm_provider_model = fetch_existing_llm_provider_by_id(provider_id, db_session)
+    if llm_provider_model is None:
+        raise OnyxError(
+            OnyxErrorCode.NOT_FOUND, f"LLM provider {provider_id} does not exist"
+        )
+
+    provider_view = LLMProviderView.from_model(
+        llm_provider_model,
+        include_image_generation_models=include_image_gen,
+        include_voice_models=True,
+    )
+    _mask_provider_credentials(provider_view)
+    return provider_view
+
+
+@admin_router.get("/provider/{provider_id}/voices")
+def list_llm_provider_voices(
+    provider_id: int,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[VoiceOption]:
+    """The voices a saved provider's text-to-speech models can use."""
+    llm_provider_model = fetch_existing_llm_provider_by_id(
+        provider_id, db_session, include_model_configurations=False
+    )
+    if llm_provider_model is None:
+        raise OnyxError(
+            OnyxErrorCode.NOT_FOUND, f"LLM provider {provider_id} does not exist"
+        )
+    try:
+        client = get_voice_provider(llm_provider_model)
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    return [VoiceOption(**voice) for voice in client.get_available_voices()]
+
+
+@admin_router.get("/voices")
+def list_voices_by_provider_type(
+    provider_type: str,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+) -> list[VoiceOption]:
+    """The voices a provider type offers, for a provider not saved yet."""
+    try:
+        client = get_voice_provider(
+            build_transient_voice_provider(provider_type=provider_type.strip().lower())
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    return [VoiceOption(**voice) for voice in client.get_available_voices()]
+
+
+@admin_router.get("/router-models")
+def list_router_model_providers(
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[LLMProviderView]:
+    """Every router model configuration, grouped under its provider. Unlike
+    the paged listings this never truncates: pickers offering a routing
+    target must see hidden routers too, so no visibility or page filter."""
+    views: list[LLMProviderView] = [
+        LLMProviderView.from_model(
+            provider,
+            include_api_key=False,
+            model_configurations=provider.model_configurations,
+        )
+        for provider in fetch_llm_providers_with_router_models(db_session)
+    ]
+    for view in views:
+        _mask_provider_credentials(view)
+    return views
+
+
+@admin_router.patch("/model-routing")
+def update_model_routing(
+    update: ModelRoutingUpdateRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> Settings:
+    """Same write path as PATCH /admin/settings for the routing fields, but
+    scoped to MANAGE_LLMS so delegated model managers can save them."""
+    with settings_write_lock():
+        settings: Settings = load_settings(raise_on_error=True)
+        if update.model_routing_enabled is not None:
+            settings.model_routing_enabled = update.model_routing_enabled
+        if "model_routing_model_configuration_id" in update.model_fields_set:
+            routing_id: int | None = update.model_routing_model_configuration_id
+            settings.model_routing_model_configuration_id = routing_id
+            if routing_id is not None:
+                routing_model: ModelConfiguration = require_router_model_configuration(
+                    db_session, routing_id
+                )
+                # Hidden routers don't reach the picker's provider payload.
+                if mark_model_configuration_visible(db_session, routing_model):
+                    invalidate_provider_listing_cache()
+        store_settings(settings)
+    return settings
+
+
+def _resolve_decision_connection(
+    request: DecisionProviderConnection, db_session: Session
+) -> None:
+    if request.provider not in DecisionProvider:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, "Unsupported decision provider")
+    existing = (
+        fetch_existing_llm_provider_by_id(request.id, db_session)
+        if request.id is not None
+        else None
+    )
+    if request.id is not None and existing is None:
+        raise OnyxError(OnyxErrorCode.NOT_FOUND, "Decision provider not found")
+    if existing and existing.purpose != LLMProviderPurpose.DECISION:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "This provider is not a decision provider",
+        )
+    if existing:
+        if existing.provider != request.provider:
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "The provider must match the saved provider",
+            )
+        if "api_base" not in request.model_fields_set:
+            request.api_base = existing.api_base
+        if "api_version" not in request.model_fields_set:
+            request.api_version = existing.api_version
+        request.custom_config = _restore_masked_custom_config_values(
+            existing_custom_config=existing.custom_config,
+            new_custom_config=request.custom_config,
+        )
+        if not request.custom_config_changed:
+            request.custom_config = existing.custom_config
+        _validate_llm_provider_change(
+            existing_api_base=existing.api_base,
+            existing_custom_config=existing.custom_config,
+            new_api_base=request.api_base,
+            new_custom_config=request.custom_config,
+            api_key_changed=request.api_key_changed,
+        )
+        if not request.api_key_changed:
+            request.api_key = (
+                existing.api_key.get_value(apply_mask=False)
+                if existing.api_key
+                else None
+            )
+        if not request.api_secret_changed:
+            request.api_secret = _stored_secret(existing)
+    if request.provider == LlmProviderNames.TYPESAFE and (
+        request.api_base or request.custom_config
+    ):
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, "TypeSafe AI uses its hosted System One API"
+        )
+    _validate_zoom_provider(
+        provider=request.provider,
+        api_key=request.api_key,
+        api_secret=request.api_secret,
+        api_base=request.api_base,
+        custom_config=request.custom_config,
+    )
+    if not (request.api_key or "").strip():
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, "Decision providers require an API key"
+        )
+
+
+def _decision_provider_catalog(
+    request: DecisionProviderConnection,
+) -> dict[str, bool] | None:
+    if request.provider == LlmProviderNames.VERCEL_AI_GATEWAY:
+        payload = _get_openai_compatible_server_response(
+            request.api_base or VERCEL_AI_GATEWAY_DEFAULT_API_BASE,
+            request.api_key,
+        )
+        items = payload.get("data")
+        if not isinstance(items, list):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Invalid models in the Vercel AI Gateway catalog",
+            )
+        return {
+            item["id"]: False
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "evaluation"
+            and isinstance(item.get("id"), str)
+            and item["id"]
+        }
+    if request.provider == LlmProviderNames.TYPESAFE:
+        return {
+            model.name: False for model in fetch_typesafe_models(request.api_key or "")
+        }
+    if request.provider == LlmProviderNames.OPENROUTER:
+        return {
+            model.id: model.supports_chat
+            for model in _openrouter_decision_details(
+                _get_openrouter_models_response(
+                    request.api_base or "https://openrouter.ai/api/v1",
+                    request.api_key,
+                    decisions_only=True,
+                )
+            )
+            if model.supports_decisions
+        }
+    return None
+
+
+@admin_router.put("/decision-provider")
+def put_decision_provider(
+    request: DecisionProviderUpsertRequest,
+    user: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> LLMProviderView:
+    _resolve_decision_connection(request, db_session)
+    try:
+        result = upsert_decision_provider(
+            request, db_session, _decision_provider_catalog(request)
+        )
+        _mask_provider_credentials(result)
+        emit_audit_event(
+            AuditAction.LLM_PROVIDER_UPDATE
+            if request.id is not None
+            else AuditAction.LLM_PROVIDER_CREATE,
+            AuditOutcome.SUCCESS,
+            actor=actor_from_user(user),
+            resource_type="llm_provider",
+            resource_id=result.id,
+            extra={"name": result.name, "provider": result.provider},
+        )
+        return result
+    except ValueError as error:
+        db_session.rollback()
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(error)) from error
+    finally:
+        invalidate_provider_listing_cache()
+
+
+@admin_router.post("/decision-provider/test")
+def test_decision_provider(
+    request: TestDecisionProviderRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    _resolve_decision_connection(request, db_session)
+    catalog = _decision_provider_catalog(request)
+    if not (
+        request.model in catalog
+        if catalog is not None
+        else model_supports_decisions(request.provider, request.model)
+    ):
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "The selected model does not support decisions",
+        )
+    try:
+        build_decision_client(
+            provider=request.provider,
+            model=request.model,
+            api_key=request.api_key or "",
+            api_secret=request.api_secret,
+            api_base=request.api_base,
+        ).decide(_DECISION_CHECK_REQUEST, flow=LLMFlow.MODEL_VALIDATION)
+    except SSRFException as error:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, f"Invalid API base URL: {error}"
+        ) from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "Decision model validation failed. Check the provider credentials and model.",
+        ) from error
+
+
+def _initial_auto_update_models(
+    provider_name: str,
+) -> list[ModelConfigurationUpsertRequest]:
+    from onyx.llm.well_known_providers.llm_provider_options import (
+        fetch_latest_models_for_provider,
+        fetch_models_for_provider,
+        get_recommendations,
+    )
+
+    recommended = [
+        model.name for model in get_recommendations().get_visible_models(provider_name)
+    ]
+    # The first sync baselines the latest catalog, so start from it too.
+    catalog = fetch_latest_models_for_provider(provider_name)
+    if catalog is None:
+        catalog = fetch_models_for_provider(provider_name)
+    # A chat provider holds no voice models.
+    return [
+        ModelConfigurationUpsertRequest(name=name, is_visible=name in recommended)
+        for name in catalog + [name for name in recommended if name not in catalog]
+        if voice_catalog_model(provider_name, name) is None
+    ]
 
 
 @admin_router.put("/provider")
@@ -539,7 +1257,7 @@ def put_llm_provider(
         False,
         description="True if creating a new one, False if updating an existing provider",
     ),
-    user: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    user: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> LLMProviderView:
     # validate request (e.g. if we're intending to create but the name already exists we should throw an error)
@@ -564,6 +1282,14 @@ def put_llm_provider(
 
     # SSRF Protection: Validate api_base and custom_config match stored values
     if existing_provider:
+        if (
+            existing_provider.provider != llm_provider_upsert_request.provider
+            and not llm_provider_upsert_request.api_key_changed
+        ):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Changing the provider requires a new API key",
+            )
         llm_provider_upsert_request.custom_config = (
             _restore_masked_custom_config_values(
                 existing_custom_config=existing_provider.custom_config,
@@ -588,14 +1314,17 @@ def put_llm_provider(
                 OnyxErrorCode.VALIDATION_ERROR,
                 f"Invalid persona IDs: {', '.join(map(str, missing_personas))}",
             )
-        # Remove duplicates while preserving order
-        seen: set[int] = set()
-        deduplicated_personas: list[int] = []
-        for persona_id in persona_ids:
-            if persona_id not in seen:
-                seen.add(persona_id)
-                deduplicated_personas.append(persona_id)
-        llm_provider_upsert_request.personas = deduplicated_personas
+        llm_provider_upsert_request.personas = list(dict.fromkeys(persona_ids))
+        # Voice runs outside agents, so an agent restriction would turn voice
+        # off for everyone. The purpose the save writes, inferred if omitted.
+        if (
+            resolve_upsert_purpose(llm_provider_upsert_request, existing_provider)
+            == LLMProviderPurpose.VOICE
+        ):
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Voice providers cannot be limited to agents.",
+            )
 
     # the llm api key is sanitized when returned to clients, so the only time we
     # should get a real key is when it is explicitly changed
@@ -605,54 +1334,86 @@ def put_llm_provider(
             if existing_provider.api_key
             else None
         )
+    if existing_provider and not llm_provider_upsert_request.api_secret_changed:
+        llm_provider_upsert_request.api_secret = _stored_secret(existing_provider)
     if existing_provider and not llm_provider_upsert_request.custom_config_changed:
         llm_provider_upsert_request.custom_config = existing_provider.custom_config
+
+    _validate_zoom_provider(
+        provider=llm_provider_upsert_request.provider,
+        api_key=llm_provider_upsert_request.api_key,
+        api_secret=llm_provider_upsert_request.api_secret,
+        api_base=llm_provider_upsert_request.api_base,
+        custom_config=llm_provider_upsert_request.custom_config,
+    )
+    _validate_voice_target_uri(
+        llm_provider_upsert_request.provider, llm_provider_upsert_request.api_base
+    )
+    _validate_voice_config(
+        provider=llm_provider_upsert_request.provider,
+        api_key=llm_provider_upsert_request.api_key,
+        api_secret=llm_provider_upsert_request.api_secret,
+        api_base=llm_provider_upsert_request.api_base,
+        # An update without voice_config keeps the stored settings.
+        voice_config=(
+            llm_provider_upsert_request.voice_config
+            if "voice_config" in llm_provider_upsert_request.model_fields_set
+            or not existing_provider
+            else existing_provider.voice_config
+        ),
+    )
 
     llm_provider_upsert_request.custom_config = _validate_and_normalize_vertex_auth(
         provider=llm_provider_upsert_request.provider,
         custom_config=llm_provider_upsert_request.custom_config,
     )
-
-    # Check if we're transitioning to Auto mode
-    transitioning_to_auto_mode = llm_provider_upsert_request.is_auto_mode and (
-        not existing_provider or not existing_provider.is_auto_mode
+    _reject_assume_role_in_multi_tenant(llm_provider_upsert_request.custom_config)
+    _validate_llm_base_urls(
+        llm_provider_upsert_request.provider,
+        llm_provider_upsert_request.api_base,
+        llm_provider_upsert_request.custom_config,
     )
 
-    # When transitioning to auto mode, preserve existing model configurations
-    # so the upsert doesn't try to delete them (which would trip the default
-    # model protection guard). sync_auto_mode_models will handle the model
-    # lifecycle afterward — adding new models, hiding removed ones, and
-    # updating the default. This is safe even if sync fails: the provider
-    # keeps its old models and default rather than losing them.
-    if transitioning_to_auto_mode and existing_provider:
-        llm_provider_upsert_request.model_configurations = [
-            ModelConfigurationUpsertRequest.from_model(mc)
-            for mc in existing_provider.model_configurations
-        ]
+    if (
+        llm_provider_upsert_request.provider == LlmProviderNames.TYPESAFE
+        and not (llm_provider_upsert_request.api_key or "").strip()
+    ):
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, "TypeSafe AI requires an API key"
+        )
+
+    if llm_provider_upsert_request.provider not in AUTO_UPDATE_PROVIDERS:
+        llm_provider_upsert_request.is_auto_mode = False
+    provider_type_changed = bool(
+        existing_provider
+        and existing_provider.provider != llm_provider_upsert_request.provider
+    )
+    enabling_auto_update = llm_provider_upsert_request.is_auto_mode and (
+        not (existing_provider and existing_provider.is_auto_mode)
+        or provider_type_changed
+    )
+    # API clients may leave the model list to auto-update.
+    if (
+        llm_provider_upsert_request.is_auto_mode
+        and not llm_provider_upsert_request.model_configurations
+    ):
+        if existing_provider and not provider_type_changed:
+            llm_provider_upsert_request.keep_existing_models = True
+        else:
+            llm_provider_upsert_request.model_configurations = (
+                _initial_auto_update_models(llm_provider_upsert_request.provider)
+            )
+
+    # Reset before the upsert, so no sync can use the old baseline once the
+    # flag is on.
+    if enabling_auto_update and existing_provider:
+        reset_seen_catalog(existing_provider.id)
 
     try:
         result = upsert_llm_provider(
             llm_provider_upsert_request=llm_provider_upsert_request,
             db_session=db_session,
         )
-
-        # If newly enabling Auto mode, sync models immediately from GitHub config
-        if transitioning_to_auto_mode:
-            from onyx.db.llm import sync_auto_mode_models
-
-            config = fetch_llm_recommendations_from_github()
-            if config and llm_provider_upsert_request.provider in config.providers:
-                updated_provider = fetch_existing_llm_provider_by_id(
-                    id=result.id, db_session=db_session
-                )
-                if updated_provider:
-                    sync_auto_mode_models(
-                        db_session,
-                        updated_provider,
-                        config,
-                    )
-                    # Refresh result with synced models
-                    result = LLMProviderView.from_model(updated_provider)
 
         _mask_provider_credentials(result)
         emit_audit_event(
@@ -670,8 +1431,8 @@ def put_llm_provider(
         logger.exception("Failed to upsert LLM Provider")
         raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e))
     finally:
-        # upsert_llm_provider and sync_auto_mode_models commit internally, so a
-        # post-commit failure must still drop cached listings
+        # upsert_llm_provider commits internally, so a post-commit failure
+        # must still drop cached listings
         invalidate_provider_listing_cache()
 
 
@@ -679,16 +1440,20 @@ def put_llm_provider(
 def delete_llm_provider(
     provider_id: int,
     force: bool = Query(False),
-    user: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    user: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> None:
     if not force:
-        model = fetch_default_llm_model(db_session)
+        # Only the chat default blocks a provider delete. Deleting a provider
+        # that holds another flow's default clears that default deliberately —
+        # see test_delete_default_vision_provider_clears_vision_default.
+        model = fetch_role_model(db_session, ModelRole.CHAT)
 
         if model and model.llm_provider_id == provider_id:
             raise OnyxError(
-                OnyxErrorCode.VALIDATION_ERROR,
-                "Cannot delete the default LLM provider",
+                OnyxErrorCode.RESOURCE_IN_USE,
+                "Cannot delete this provider: it holds the deployment's chat "
+                "default model. Repoint that default first, or pass force=true.",
             )
 
     try:
@@ -706,24 +1471,44 @@ def delete_llm_provider(
     invalidate_provider_listing_cache()
 
 
+@admin_router.post("/defaults")
+def update_defaults(
+    changes: DefaultModelChanges,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    """Move or clear several deployment defaults at once."""
+    try:
+        apply_default_changes__no_commit(db_session, changes.default_changes)
+        db_session.commit()
+    except ValueError as e:
+        db_session.rollback()
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e))
+    invalidate_provider_listing_cache()
+
+
 @admin_router.post("/default")
 def set_provider_as_default(
     default_model_request: DefaultModel,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> None:
-    update_default_provider(
-        provider_id=default_model_request.provider_id,
-        model_name=default_model_request.model_name,
-        db_session=db_session,
-    )
+    try:
+        set_role_model(
+            db_session,
+            ModelRole.CHAT,
+            default_model_request.provider_id,
+            default_model_request.model_name,
+        )
+    except ValueError as exc:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(exc)) from exc
     invalidate_provider_listing_cache()
 
 
 @admin_router.post("/default-vision")
 def set_provider_as_default_vision(
     default_model: DefaultModel,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> None:
     update_default_vision_provider(
@@ -734,9 +1519,64 @@ def set_provider_as_default_vision(
     invalidate_provider_listing_cache()
 
 
+@admin_router.post("/default-chat-naming")
+def set_provider_as_default_chat_naming(
+    default_model: DefaultModel,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    try:
+        set_role_model(
+            db_session,
+            ModelRole.CHAT_NAMING,
+            default_model.provider_id,
+            default_model.model_name,
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    invalidate_provider_listing_cache()
+
+
+@admin_router.delete("/default-chat-naming")
+def clear_default_chat_naming(
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    """Clear the naming override; use the session model instead."""
+    clear_role(db_session, ModelRole.CHAT_NAMING)
+    invalidate_provider_listing_cache()
+
+
+@admin_router.post("/default-search-selection")
+def set_provider_as_default_search_selection(
+    default_model: DefaultModel,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    try:
+        set_role_model(
+            db_session,
+            ModelRole.SEARCH_SELECTION,
+            default_model.provider_id,
+            default_model.model_name,
+        )
+    except ValueError as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, str(e)) from e
+    invalidate_provider_listing_cache()
+
+
+@admin_router.delete("/default-search-selection")
+def clear_default_search_selection(
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> None:
+    clear_role(db_session, ModelRole.SEARCH_SELECTION)
+    invalidate_provider_listing_cache()
+
+
 @admin_router.get("/auto-config")
 def get_auto_config(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
 ) -> dict:
     """Get the current Auto mode configuration from GitHub.
 
@@ -754,7 +1594,7 @@ def get_auto_config(
 
 @admin_router.get("/vision-providers")
 def get_vision_capable_providers(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> LLMProviderResponse[VisionProviderResponse]:
     """Return a list of LLM providers and their models that support image input"""
@@ -767,6 +1607,8 @@ def get_vision_capable_providers(
     providers_by_id: dict[int, LLMProviderView] = {}
 
     for vision_model in vision_models:
+        if LLMModelFlowType.CHAT not in vision_model.llm_model_flow_types:
+            continue
         provider_id = vision_model.llm_provider.id
         provider_models[provider_id].append(vision_model.name)
         # Only create the view once per provider
@@ -789,12 +1631,130 @@ def get_vision_capable_providers(
     return LLMProviderResponse[VisionProviderResponse].from_models(
         providers=vision_provider_response,
         default_vision=DefaultModel.from_model_config(
-            fetch_default_vision_model(db_session)
+            fetch_role_model(db_session, ModelRole.IMAGE_PROCESSING)
         ),
     )
 
 
 """Endpoints for all"""
+
+
+def _fetch_persona_for_listing(
+    persona_id: int, user: User, db_session: Session
+) -> Persona:
+    persona = fetch_persona_with_groups(db_session, persona_id)
+    if not persona:
+        raise OnyxError(OnyxErrorCode.PERSONA_NOT_FOUND, "Persona not found")
+
+    if not user_can_access_persona(db_session, persona_id, user, get_editable=False):
+        raise OnyxError(
+            OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
+            "You don't have access to this assistant",
+        )
+    return persona
+
+
+def _page_model_windows(
+    db_session: Session,
+    providers: list[LLMProviderModel],
+    pinned_models: list[ModelConfiguration | None],
+    flow_type: LLMModelFlowType | None = None,
+) -> dict[int, ModelConfigurationWindow]:
+    """Each provider's first page of models, for listings whose client pages
+    the rest in. `pinned_models` (the defaults, None where unset) ride along
+    even when they sort past the page, so clients can resolve them."""
+    windows = fetch_model_configurations_page(
+        db_session, [provider.id for provider in providers], flow_type=flow_type
+    )
+    for model in pinned_models:
+        if model is None or (
+            flow_type is not None and flow_type not in model.llm_model_flow_types
+        ):
+            continue
+        window = windows.get(model.llm_provider_id)
+        if window is None or any(
+            mc.id == model.id for mc in window.model_configurations
+        ):
+            continue
+        window.model_configurations.append(model)
+    return windows
+
+
+def _build_provider_descriptors(
+    db_session: Session,
+    providers: list[LLMProviderModel],
+    pinned_models: list[ModelConfiguration | None],
+) -> list[LLMProviderDescriptor]:
+    providers = [
+        provider
+        for provider in providers
+        if provider.provider != LlmProviderNames.TYPESAFE
+    ]
+    windows = _page_model_windows(
+        db_session, providers, pinned_models, flow_type=LLMModelFlowType.CHAT
+    )
+    return [
+        LLMProviderDescriptor.from_model(
+            provider,
+            windows[provider.id].model_configurations,
+            windows[provider.id].next_offset,
+        )
+        for provider in providers
+    ]
+
+
+@basic_router.get(
+    "/provider/{provider_id}/models", dependencies=[Depends(scope_exempt)]
+)
+def list_llm_provider_models(
+    provider_id: int,
+    offset: int = Query(0, ge=0),
+    query: str | None = Query(None, max_length=200),
+    persona_id: int | None = Query(None),
+    flow_type: LLMModelFlowType | None = Query(None),
+    user: User = Depends(current_chat_accessible_user),
+    db_session: Session = Depends(get_session),
+) -> ModelConfigurationPage:
+    """The next page of a provider's models after the listing's first page, or
+    with `query` one page of the models whose names contain it. `persona_id`
+    applies that persona's restrictions as the persona listing does."""
+    provider = fetch_existing_llm_provider_by_id(
+        provider_id, db_session, include_model_configurations=False
+    )
+    if provider is None:
+        raise OnyxError(
+            OnyxErrorCode.NOT_FOUND, f"LLM provider {provider_id} does not exist"
+        )
+
+    persona = (
+        _fetch_persona_for_listing(persona_id, user, db_session)
+        if persona_id is not None
+        else None
+    )
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
+    user_group_ids = (
+        set() if can_manage_llms else fetch_user_group_ids(db_session, user)
+    )
+    if not can_user_access_llm_provider(
+        provider, user_group_ids, persona, can_manage_llms=can_manage_llms
+    ):
+        raise OnyxError(
+            OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
+            "You don't have access to this LLM provider",
+        )
+
+    window = fetch_model_configurations_page(
+        db_session,
+        [provider_id],
+        offset=offset,
+        name_query=query,
+        flow_type=flow_type if can_manage_llms else LLMModelFlowType.CHAT,
+    )[provider_id]
+    return ModelConfigurationPage.from_model(
+        provider,
+        window.model_configurations,
+        window.next_offset,
+    )
 
 
 @basic_router.get("/provider")
@@ -814,30 +1774,43 @@ def list_llm_provider_basics(
     start_time = datetime.now(timezone.utc)
     logger.debug("Starting to fetch user-accessible LLM providers")
 
-    is_admin = user.role == UserRole.ADMIN
-    user_group_ids = set() if is_admin else fetch_user_group_ids(db_session, user)
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
+    user_group_ids = (
+        set() if can_manage_llms else fetch_user_group_ids(db_session, user)
+    )
 
     cache_lookup = get_cached_provider_listing(
-        persona_id=None, is_admin=is_admin, user_group_ids=user_group_ids
+        persona_id=None, is_admin=can_manage_llms, user_group_ids=user_group_ids
     )
     if cache_lookup.response is not None:
         return cache_lookup.response
 
-    all_providers = fetch_existing_llm_providers(db_session, [])
+    all_providers = fetch_existing_llm_providers(
+        db_session, [], include_model_configurations=False
+    )
+    default_text_model = fetch_role_model(db_session, ModelRole.CHAT)
+    default_vision_model = fetch_role_model(db_session, ModelRole.IMAGE_PROCESSING)
 
-    accessible_providers = []
-
-    for provider in all_providers:
-        # Use centralized access control logic with persona=None since we're
-        # listing providers without a specific persona context. This correctly:
-        # - Includes public providers WITHOUT persona restrictions
-        # - Includes providers user can access via group membership
-        # - Excludes providers with persona restrictions (requires specific persona)
-        # - Excludes non-public providers with no restrictions (admin-only)
-        if can_user_access_llm_provider(
-            provider, user_group_ids, persona=None, is_admin=is_admin
-        ):
-            accessible_providers.append(LLMProviderDescriptor.from_model(provider))
+    # Use centralized access control logic with persona=None since we're
+    # listing providers without a specific persona context. This correctly:
+    # - Includes public providers WITHOUT persona restrictions
+    # - Includes providers user can access via group membership
+    # - Excludes providers with persona restrictions (requires specific persona)
+    # - Excludes non-public providers with no restrictions (admin-only)
+    accessible_providers = _build_provider_descriptors(
+        db_session,
+        [
+            provider
+            for provider in all_providers
+            if can_user_access_llm_provider(
+                provider, user_group_ids, persona=None, can_manage_llms=can_manage_llms
+            )
+        ],
+        [
+            default_text_model,
+            default_vision_model,
+        ],
+    )
 
     end_time = datetime.now(timezone.utc)
     duration = (end_time - start_time).total_seconds()
@@ -849,16 +1822,12 @@ def list_llm_provider_basics(
 
     response = LLMProviderResponse[LLMProviderDescriptor].from_models(
         providers=accessible_providers,
-        default_text=DefaultModel.from_model_config(
-            fetch_default_llm_model(db_session)
-        ),
-        default_vision=DefaultModel.from_model_config(
-            fetch_default_vision_model(db_session)
-        ),
+        default_text=DefaultModel.from_model_config(default_text_model),
+        default_vision=DefaultModel.from_model_config(default_vision_model),
     )
     cache_provider_listing(
         persona_id=None,
-        is_admin=is_admin,
+        is_admin=can_manage_llms,
         user_group_ids=user_group_ids,
         response=response,
         version=cache_lookup.version,
@@ -873,7 +1842,7 @@ def get_valid_model_names_for_persona(
 ) -> list[str]:
     """Get all valid model names that a user can access for this persona.
 
-    Returns a list of model names (e.g., ["gpt-4o", "claude-3-5-sonnet"]) that are
+    Returns a list of model names (e.g., ["gpt-6-sol", "claude-3-5-sonnet"]) that are
     available to the user when using this persona, respecting all RBAC restrictions.
     Public providers are included unless they have persona restrictions that exclude this persona.
     """
@@ -881,22 +1850,27 @@ def get_valid_model_names_for_persona(
     if not persona:
         return []
 
-    is_admin = user.role == UserRole.ADMIN
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
     all_providers = fetch_existing_llm_providers(
         db_session, [LLMModelFlowType.CHAT, LLMModelFlowType.VISION]
     )
-    user_group_ids = set() if is_admin else fetch_user_group_ids(db_session, user)
+    user_group_ids = (
+        set() if can_manage_llms else fetch_user_group_ids(db_session, user)
+    )
 
     valid_models = []
     for llm_provider_model in all_providers:
         # Check access with persona context — respects all RBAC restrictions
         if can_user_access_llm_provider(
-            llm_provider_model, user_group_ids, persona, is_admin=is_admin
+            llm_provider_model, user_group_ids, persona, can_manage_llms=can_manage_llms
         ):
             # Collect all model names from this provider
-            for model_config in llm_provider_model.model_configurations:
-                if model_config.is_visible:
-                    valid_models.append(model_config.name)
+            valid_models.extend(
+                model_config.name
+                for model_config in llm_provider_model.model_configurations
+                if model_config.is_visible
+                and LLMModelFlowType.CHAT in model_config.llm_model_flow_types
+            )
 
     return valid_models
 
@@ -911,19 +1885,25 @@ def get_valid_model_configuration_ids_for_persona(
     Unlike `get_valid_model_names_for_persona`, this check is unambiguous when
     multiple providers expose a model with the same name.
     """
-    is_admin = user.role == UserRole.ADMIN
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
     all_providers = fetch_existing_llm_providers(
         db_session, [LLMModelFlowType.CHAT, LLMModelFlowType.VISION]
     )
-    user_group_ids = set() if is_admin else fetch_user_group_ids(db_session, user)
+    user_group_ids = (
+        set() if can_manage_llms else fetch_user_group_ids(db_session, user)
+    )
 
     valid_ids: set[int] = set()
     for llm_provider_model in all_providers:
         if can_user_access_llm_provider(
-            llm_provider_model, user_group_ids, persona, is_admin=is_admin
+            llm_provider_model, user_group_ids, persona, can_manage_llms=can_manage_llms
         ):
             for model_config in llm_provider_model.model_configurations:
-                if model_config.is_visible and model_config.id is not None:
+                if (
+                    model_config.is_visible
+                    and model_config.id is not None
+                    and LLMModelFlowType.CHAT in model_config.llm_model_flow_types
+                ):
                     valid_ids.add(model_config.id)
     return valid_ids
 
@@ -946,40 +1926,65 @@ def list_llm_providers_for_persona(
     start_time = datetime.now(timezone.utc)
     logger.debug("Starting to fetch LLM providers for persona %s", persona_id)
 
-    persona = fetch_persona_with_groups(db_session, persona_id)
-    if not persona:
-        raise OnyxError(OnyxErrorCode.PERSONA_NOT_FOUND, "Persona not found")
+    persona = _fetch_persona_for_listing(persona_id, user, db_session)
 
-    # Verify user has access to this persona
-    if not user_can_access_persona(db_session, persona_id, user, get_editable=False):
-        raise OnyxError(
-            OnyxErrorCode.INSUFFICIENT_PERMISSIONS,
-            "You don't have access to this assistant",
-        )
-
-    is_admin = user.role == UserRole.ADMIN
-    user_group_ids = set() if is_admin else fetch_user_group_ids(db_session, user)
+    can_manage_llms = has_global_permission(user, Permission.MANAGE_LLMS)
+    user_group_ids = (
+        set() if can_manage_llms else fetch_user_group_ids(db_session, user)
+    )
 
     cache_lookup = get_cached_provider_listing(
-        persona_id=persona_id, is_admin=is_admin, user_group_ids=user_group_ids
+        persona_id=persona_id, is_admin=can_manage_llms, user_group_ids=user_group_ids
     )
     if cache_lookup.response is not None:
         return cache_lookup.response
 
     all_providers = fetch_existing_llm_providers(
-        db_session, [LLMModelFlowType.CHAT, LLMModelFlowType.VISION]
+        db_session,
+        [LLMModelFlowType.CHAT, LLMModelFlowType.VISION],
+        include_model_configurations=False,
     )
 
-    llm_provider_list: list[LLMProviderDescriptor] = []
+    default_text_model = fetch_role_model(db_session, ModelRole.CHAT)
+    default_vision_model = fetch_role_model(db_session, ModelRole.IMAGE_PROCESSING)
 
-    for llm_provider_model in all_providers:
-        # Check access with persona context — respects persona restrictions
-        if can_user_access_llm_provider(
-            llm_provider_model, user_group_ids, persona, is_admin=is_admin
+    # Build default_text and default_vision using the persona's model config FK when
+    # available, falling back to the global defaults.
+    default_text = DefaultModel.from_model_config(default_text_model)
+    default_vision = DefaultModel.from_model_config(default_vision_model)
+
+    persona_default_model: ModelConfiguration | None = None
+    if persona.default_model_configuration_id:
+        model_config = fetch_model_configuration_by_id(
+            db_session, persona.default_model_configuration_id
+        )
+        if model_config and can_user_access_llm_provider(
+            model_config.llm_provider,
+            user_group_ids,
+            persona,
+            can_manage_llms=can_manage_llms,
         ):
-            llm_provider_list.append(
-                LLMProviderDescriptor.from_model(llm_provider_model)
+            persona_default_model = model_config
+            default_text = DefaultModel(
+                provider_id=model_config.llm_provider_id,
+                model_name=model_config.name,
             )
+
+    # Check access with persona context — respects persona restrictions
+    llm_provider_list = _build_provider_descriptors(
+        db_session,
+        [
+            llm_provider_model
+            for llm_provider_model in all_providers
+            if can_user_access_llm_provider(
+                llm_provider_model,
+                user_group_ids,
+                persona,
+                can_manage_llms=can_manage_llms,
+            )
+        ],
+        [default_text_model, default_vision_model, persona_default_model],
+    )
 
     end_time = datetime.now(timezone.utc)
     duration = (end_time - start_time).total_seconds()
@@ -990,26 +1995,6 @@ def list_llm_providers_for_persona(
         format(duration, ".2f"),
     )
 
-    default_text_model = fetch_default_llm_model(db_session)
-    default_vision_model = fetch_default_vision_model(db_session)
-
-    # Build default_text and default_vision using the persona's model config FK when
-    # available, falling back to the global defaults.
-    default_text = DefaultModel.from_model_config(default_text_model)
-    default_vision = DefaultModel.from_model_config(default_vision_model)
-
-    if persona.default_model_configuration_id:
-        model_config = fetch_model_configuration_by_id(
-            db_session, persona.default_model_configuration_id
-        )
-        if model_config and can_user_access_llm_provider(
-            model_config.llm_provider, user_group_ids, persona, is_admin=is_admin
-        ):
-            default_text = DefaultModel(
-                provider_id=model_config.llm_provider_id,
-                model_name=model_config.name,
-            )
-
     response = LLMProviderResponse[LLMProviderDescriptor].from_models(
         providers=llm_provider_list,
         default_text=default_text,
@@ -1017,7 +2002,7 @@ def list_llm_providers_for_persona(
     )
     cache_provider_listing(
         persona_id=persona_id,
-        is_admin=is_admin,
+        is_admin=can_manage_llms,
         user_group_ids=user_group_ids,
         response=response,
         version=cache_lookup.version,
@@ -1027,7 +2012,7 @@ def list_llm_providers_for_persona(
 
 @admin_router.get("/provider-contextual-cost")
 def get_provider_contextual_cost(
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[LLMCost]:
     """
@@ -1111,7 +2096,7 @@ def _build_bedrock_bearer_token_session(token: str, region_name: str) -> boto3.S
 @admin_router.post("/bedrock/available-models")
 def get_bedrock_available_models(
     request: BedrockModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[BedrockFinalModelResponse]:
     """Fetch available Bedrock models for a specific region and credentials.
@@ -1124,6 +2109,8 @@ def get_bedrock_available_models(
     bearer_token = _resolve_bedrock_bearer_token(
         request.aws_bearer_token_bedrock, request.provider_id, db_session
     )
+    if MULTI_TENANT and (request.aws_role_name or request.aws_external_id):
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, _ASSUME_ROLE_MULTI_TENANT_ERROR)
 
     try:
         # Precedence: bearer → keys → IAM
@@ -1142,6 +2129,15 @@ def get_bedrock_available_models(
             )
         else:
             session = boto3.Session(region_name=request.aws_region_name)
+
+        # Bearer tokens are bound to one account, so a role only applies to SigV4 auth.
+        if request.aws_role_name and not bearer_token:
+            session = _assume_bedrock_role(
+                base_session=session,
+                role_arn=request.aws_role_name,
+                external_id=request.aws_external_id,
+                region_name=request.aws_region_name,
+            )
 
         try:
             bedrock = session.client("bedrock", config=client_config)
@@ -1210,8 +2206,11 @@ def get_bedrock_available_models(
                                 if profile_name
                                 else generate_bedrock_display_name(profile_id)
                             ),
-                            # Infer vision support from known vision models
-                            "supports_image_input": infer_vision_support(profile_id),
+                            "supports_image_input": (
+                                catalog_model_supports_image_input(
+                                    profile_id, LlmProviderNames.BEDROCK
+                                )
+                            ),
                         }
         except Exception as e:
             logger.warning("Couldn't fetch inference profiles for Bedrock: %s", e)
@@ -1279,9 +2278,14 @@ def _get_ollama_available_model_names(api_base: str) -> set[str]:
     """
     tags_url = f"{api_base}/api/tags"
     try:
-        response = httpx.get(tags_url, timeout=5.0)
+        with SSRFGuardClient(
+            configured_server_ssrf_params(allow_loopback=True)
+        ) as client:
+            response = client.get(tags_url, timeout=5.0)
         response.raise_for_status()
         response_json = response.json()
+    except SSRFException as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, f"Invalid API base URL: {e}")
     except httpx.HTTPStatusError as e:
         raise OnyxError(
             OnyxErrorCode.BAD_GATEWAY,
@@ -1307,7 +2311,7 @@ def _get_ollama_available_model_names(api_base: str) -> set[str]:
 @admin_router.post("/ollama/available-models")
 def get_ollama_available_models(
     request: OllamaModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[OllamaFinalModelResponse]:
     """Fetch the list of available models from an Ollama server."""
@@ -1319,10 +2323,6 @@ def get_ollama_available_models(
             "API base URL is required to fetch Ollama models.",
         )
 
-    # NOTE: most people run Ollama locally, so we don't disallow internal URLs
-    # the only way this could be used for SSRF is if there's another endpoint that
-    # is not protected + exposes sensitive information on the `/api/tags` endpoint
-    # with the same response format
     model_names = _get_ollama_available_model_names(cleaned_api_base)
     if not model_names:
         raise OnyxError(
@@ -1333,55 +2333,62 @@ def get_ollama_available_models(
     all_models_with_context_size_and_vision: list[OllamaFinalModelResponse] = []
     show_url = f"{cleaned_api_base}/api/show"
 
-    for model_name in model_names:
-        context_limit: int | None = None
-        supports_image_input: bool | None = None
-        try:
-            show_response = httpx.post(
-                show_url,
-                json={"model": model_name},
-                timeout=5.0,
-            )
-            show_response.raise_for_status()
-            show_response_json = show_response.json()
+    with SSRFGuardClient(
+        configured_server_ssrf_params(allow_loopback=True)
+    ) as show_client:
+        for model_name in model_names:
+            context_limit: int | None = None
+            supports_image_input: bool | None = None
+            try:
+                show_response = show_client.post(
+                    show_url,
+                    json={"model": model_name},
+                    timeout=5.0,
+                )
+                show_response.raise_for_status()
+                show_response_json = show_response.json()
 
-            # Parse the response into the expected format
-            ollama_model_details = OllamaModelDetails.model_validate(show_response_json)
+                # Parse the response into the expected format
+                ollama_model_details = OllamaModelDetails.model_validate(
+                    show_response_json
+                )
 
-            # Check if this model supports completion/chat
-            if not ollama_model_details.supports_completion():
-                continue
+                # Check if this model supports completion/chat
+                if not ollama_model_details.supports_completion():
+                    continue
 
-            # Optimistically access. Context limit is stored as "model_architecture.context" = int
-            architecture = ollama_model_details.model_info.get(
-                "general.architecture", ""
-            )
-            context_limit = (
-                ollama_model_details.num_ctx
-                or ollama_model_details.model_info.get(architecture + ".context_length")
-            )
-            supports_image_input = ollama_model_details.supports_image_input()
-        except ValidationError as e:
-            logger.warning(
-                "Invalid model details from Ollama server",
-                extra={"model": model_name, "validation_error": str(e)},
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to fetch Ollama model details",
-                extra={"model": model_name, "error": str(e)},
-            )
+                # Optimistically access. Context limit is stored as "model_architecture.context" = int
+                architecture = ollama_model_details.model_info.get(
+                    "general.architecture", ""
+                )
+                context_limit = (
+                    ollama_model_details.num_ctx
+                    or ollama_model_details.model_info.get(
+                        architecture + ".context_length"
+                    )
+                )
+                supports_image_input = ollama_model_details.supports_image_input()
+            except ValidationError as e:
+                logger.warning(
+                    "Invalid model details from Ollama server",
+                    extra={"model": model_name, "validation_error": str(e)},
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to fetch Ollama model details",
+                    extra={"model": model_name, "error": str(e)},
+                )
 
-        # Note: context_limit may be None if Ollama API doesn't provide it.
-        # The runtime will use LiteLLM fallback logic to determine max tokens.
-        all_models_with_context_size_and_vision.append(
-            OllamaFinalModelResponse(
-                name=model_name,
-                display_name=generate_ollama_display_name(model_name),
-                max_input_tokens=context_limit,
-                supports_image_input=supports_image_input or False,
+            # Note: context_limit may be None if Ollama API doesn't provide it.
+            # The runtime will use LiteLLM fallback logic to determine max tokens.
+            all_models_with_context_size_and_vision.append(
+                OllamaFinalModelResponse(
+                    name=model_name,
+                    display_name=generate_ollama_display_name(model_name),
+                    max_input_tokens=context_limit,
+                    supports_image_input=supports_image_input or False,
+                )
             )
-        )
 
     sorted_results = sorted(
         all_models_with_context_size_and_vision,
@@ -1408,10 +2415,14 @@ def get_ollama_available_models(
     return sorted_results
 
 
-def _get_openrouter_models_response(api_base: str, api_key: str | None) -> dict:
+def _get_openrouter_models_response(
+    api_base: str, api_key: str | None, *, decisions_only: bool = False
+) -> dict:
     """Perform GET to OpenRouter /models and return parsed JSON."""
     cleaned_api_base = api_base.strip().rstrip("/")
     url = f"{cleaned_api_base}/models"
+    if decisions_only:
+        url += "?output_modalities=decisions"
     headers: dict[str, str] = {
         # Optional headers recommended by OpenRouter for attribution
         "HTTP-Referer": "https://onyx.app",
@@ -1420,9 +2431,14 @@ def _get_openrouter_models_response(api_base: str, api_key: str | None) -> dict:
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
-        response = httpx.get(url, headers=headers, timeout=10.0)
+        with SSRFGuardClient(
+            configured_server_ssrf_params(allow_loopback=True)
+        ) as client:
+            response = client.get(url, headers=headers, timeout=10.0)
         response.raise_for_status()
         return response.json()
+    except SSRFException as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, f"Invalid API base URL: {e}")
     except Exception as e:
         raise OnyxError(
             OnyxErrorCode.BAD_GATEWAY,
@@ -1430,16 +2446,75 @@ def _get_openrouter_models_response(api_base: str, api_key: str | None) -> dict:
         )
 
 
+@admin_router.post("/typesafe/available-models")
+def get_typesafe_available_models(
+    request: TypeSafeModelsRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[OpenRouterFinalModelResponse]:
+    api_key = request.api_key
+    if request.provider_id is not None:
+        provider = fetch_existing_llm_provider_by_id(request.provider_id, db_session)
+        if provider is None or provider.provider != LlmProviderNames.TYPESAFE:
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Model discovery requires a TypeSafe AI provider",
+            )
+        if provider.api_key:
+            stored_key = provider.api_key.get_value(apply_mask=False)
+            if not api_key or api_key == _mask_string(stored_key):
+                api_key = stored_key
+    if not api_key or not api_key.strip():
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR, "TypeSafe AI requires an API key"
+        )
+    results = [
+        OpenRouterFinalModelResponse(
+            name=model.name,
+            display_name=model.name,
+            max_input_tokens=None,
+            supports_image_input=False,
+            supports_chat=False,
+            supports_decisions=True,
+        )
+        for model in fetch_typesafe_models(api_key)
+    ]
+    if request.provider_id is not None:
+        _sync_fetched_models(
+            db_session=db_session,
+            provider_id=request.provider_id,
+            models=[
+                SyncModelEntry(
+                    name=model.name,
+                    display_name=model.display_name,
+                    supports_chat=False,
+                    supports_decisions=True,
+                )
+                for model in results
+            ],
+            source_label="TypeSafe AI",
+        )
+    return results
+
+
 @admin_router.post("/openrouter/available-models")
 def get_openrouter_available_models(
     request: OpenRouterModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[OpenRouterFinalModelResponse]:
     """Fetch available models from OpenRouter `/models` endpoint.
 
     Parses id, name (display), context_length, and architecture.input_modalities.
     """
+
+    if request.provider_id is not None:
+        provider = fetch_existing_llm_provider_by_id(request.provider_id, db_session)
+        if provider is None or provider.provider != LlmProviderNames.OPENROUTER:
+            raise OnyxError(
+                OnyxErrorCode.VALIDATION_ERROR,
+                "Model discovery requires an OpenRouter provider",
+            )
 
     api_key = _resolve_api_key(
         request.api_key, request.provider_id, request.api_base, db_session
@@ -1448,8 +2523,26 @@ def get_openrouter_available_models(
     response_json = _get_openrouter_models_response(
         api_base=request.api_base, api_key=api_key
     )
+    try:
+        decision_json = _get_openrouter_models_response(
+            api_base=request.api_base, api_key=api_key, decisions_only=True
+        )
+    except OnyxError:
+        logger.warning(
+            "OpenRouter decision discovery unavailable; returning the chat catalog"
+        )
+        decision_json = {"data": []}
 
     data = response_json.get("data", [])
+    decision_data = decision_json.get("data", [])
+    if isinstance(data, list) and isinstance(decision_data, list):
+        data = list(
+            {
+                item["id"]: item
+                for item in [*data, *decision_data]
+                if isinstance(item, dict) and "id" in item
+            }.values()
+        )
     if not isinstance(data, list) or len(data) == 0:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
@@ -1479,6 +2572,9 @@ def get_openrouter_available_models(
                     display_name=display_name,
                     max_input_tokens=context_length,
                     supports_image_input=model_details.supports_image_input,
+                    supports_chat=model_details.supports_chat,
+                    supports_decisions=model_details.supports_decisions,
+                    is_router=model_details.is_router,
                 )
             )
         except Exception as e:
@@ -1506,6 +2602,9 @@ def get_openrouter_available_models(
                     display_name=r.display_name,
                     max_input_tokens=r.max_input_tokens,
                     supports_image_input=r.supports_image_input,
+                    supports_chat=r.supports_chat,
+                    supports_decisions=r.supports_decisions,
+                    is_router=r.is_router,
                 )
                 for r in sorted_results
             ],
@@ -1518,7 +2617,7 @@ def get_openrouter_available_models(
 @admin_router.post("/lm-studio/available-models")
 def get_lm_studio_available_models(
     request: LMStudioModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[LMStudioFinalModelResponse]:
     """Fetch available models from an LM Studio server.
@@ -1558,9 +2657,14 @@ def get_lm_studio_available_models(
         headers["Authorization"] = f"Bearer {api_key}"
 
     try:
-        response = httpx.get(url, headers=headers, timeout=10.0)
+        with SSRFGuardClient(
+            configured_server_ssrf_params(allow_loopback=True)
+        ) as client:
+            response = client.get(url, headers=headers, timeout=10.0)
         response.raise_for_status()
         response_json = response.json()
+    except SSRFException as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, f"Invalid API base URL: {e}")
     except Exception as e:
         raise OnyxError(
             OnyxErrorCode.BAD_GATEWAY,
@@ -1576,28 +2680,38 @@ def get_lm_studio_available_models(
 
     results: list[LMStudioFinalModelResponse] = []
     for item in models:
-        # Filter to LLM-type models only (skip embeddings, etc.)
-        if item.get("type") != "llm":
-            continue
+        try:
+            # Filter to LLM-type models only (skip embeddings, etc.)
+            if item.get("type") != "llm":
+                continue
 
-        model_key = item.get("key")
-        if not model_key:
-            continue
+            model_key = item.get("key")
+            if not model_key:
+                continue
 
-        display_name = item.get("display_name") or model_key
-        max_context_length = item.get("max_context_length")
-        capabilities = item.get("capabilities") or {}
+            display_name = item.get("display_name") or model_key
+            max_context_length = item.get("max_context_length")
+            capabilities = item.get("capabilities") or {}
 
-        results.append(
-            LMStudioFinalModelResponse(
-                name=model_key,
-                display_name=display_name,
-                max_input_tokens=max_context_length,
-                supports_image_input=capabilities.get("vision", False),
-                supports_reasoning=capabilities.get("reasoning", False)
-                or is_reasoning_model(model_key, display_name),
+            results.append(
+                LMStudioFinalModelResponse(
+                    name=model_key,
+                    display_name=display_name,
+                    max_input_tokens=max_context_length,
+                    supports_image_input=lm_studio_capability_enabled(
+                        capabilities.get("vision")
+                    ),
+                    supports_reasoning=lm_studio_capability_enabled(
+                        capabilities.get("reasoning")
+                    )
+                    or is_reasoning_model(model_key, display_name),
+                )
             )
-        )
+        except Exception as e:
+            logger.warning(
+                "Failed to parse LM Studio model entry",
+                extra={"error": str(e), "item": str(item)[:1000]},
+            )
 
     if not results:
         raise OnyxError(
@@ -1631,7 +2745,7 @@ def get_lm_studio_available_models(
 @admin_router.post("/litellm/available-models")
 def get_litellm_available_models(
     request: LitellmModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[LitellmFinalModelResponse]:
     """Fetch available models from LiteLLM proxy /v1/model/info endpoint."""
@@ -1657,8 +2771,8 @@ def get_litellm_available_models(
 
             litellm_params_model = model_details.get_litellm_params_model()
 
-            # Skip embedding models
-            if is_embedding_model(litellm_params_model) or is_embedding_model(
+            # Skip non-chat models
+            if is_non_chat_model(litellm_params_model) or is_non_chat_model(
                 model_details.model_name
             ):
                 continue
@@ -1735,9 +2849,14 @@ def _get_openai_compatible_models_response(
         headers.pop("Authorization")
 
     try:
-        response = httpx.get(url, headers=headers, timeout=10.0)
+        with SSRFGuardClient(
+            configured_server_ssrf_params(allow_loopback=True)
+        ) as client:
+            response = client.get(url, headers=headers, timeout=10.0)
         response.raise_for_status()
         return response.json()
+    except SSRFException as e:
+        raise OnyxError(OnyxErrorCode.VALIDATION_ERROR, f"Invalid API base URL: {e}")
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 401:
             raise OnyxError(
@@ -1780,7 +2899,7 @@ def _get_openai_compatible_models_response(
 @admin_router.post("/bifrost/available-models")
 def get_bifrost_available_models(
     request: BifrostModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[BifrostFinalModelResponse]:
     """Fetch available models from Bifrost gateway /v1/models endpoint."""
@@ -1811,8 +2930,8 @@ def get_bifrost_available_models(
             if not model_id:
                 continue
 
-            # Skip embedding models
-            if is_embedding_model(model_id):
+            # Skip non-chat models
+            if is_non_chat_model(model_id):
                 continue
 
             results.append(
@@ -1820,11 +2939,16 @@ def get_bifrost_available_models(
                     name=model_id,
                     display_name=model_name,
                     max_input_tokens=model.get("context_length"),
-                    # Vision support from the LiteLLM cost map, not a hardcoded list
-                    supports_image_input=litellm_thinks_model_supports_image_input(
+                    # Vision support from the model catalog, not a hardcoded list
+                    supports_image_input=catalog_model_supports_image_input(
                         model_id, LlmProviderNames.BIFROST
                     ),
-                    supports_reasoning=is_reasoning_model(model_id, model_name),
+                    # Reasoning support from the model catalog, with the
+                    # substring heuristic covering models LiteLLM doesn't know
+                    supports_reasoning=model_is_reasoning_model(
+                        model_id, LlmProviderNames.BIFROST
+                    )
+                    or is_reasoning_model(model_id, model_name),
                 )
             )
         except Exception as e:
@@ -1914,7 +3038,7 @@ def _nebius_modality_supports_image(model: dict) -> bool:
 @admin_router.post("/nebius-tokenfactory/available-models")
 def get_nebius_tokenfactory_available_models(
     request: NebiusTokenfactoryModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[NebiusTokenfactoryFinalModelResponse]:
     """Fetch chat models from Nebius TokenFactory, with per-model context
@@ -1940,7 +3064,7 @@ def get_nebius_tokenfactory_available_models(
             model_id = model.get("id", "")
             if not model_id:
                 continue
-            if is_embedding_model(model_id):
+            if is_non_chat_model(model_id):
                 continue
 
             # Only keep models whose output modality is text (chat / vision-chat);
@@ -1960,7 +3084,11 @@ def get_nebius_tokenfactory_available_models(
                 supports_reasoning = "reasoning" in feature_list
             else:
                 feature_list = []
-                supports_reasoning = is_reasoning_model(model_id, display_name)
+                # No feature data from the source; fall back to the LiteLLM
+                # cost map, then the substring heuristic
+                supports_reasoning = model_is_reasoning_model(
+                    model_id, LlmProviderNames.NEBIUS_TOKENFACTORY
+                ) or is_reasoning_model(model_id, display_name)
 
             # Display-only metadata for the model picker.
             regions = model.get("regions") or []
@@ -2024,7 +3152,7 @@ def get_nebius_tokenfactory_available_models(
 @admin_router.post("/openai-compatible/available-models")
 def get_openai_compatible_server_available_models(
     request: OpenAICompatibleModelsRequest,
-    _: User = Depends(require_permission(Permission.FULL_ADMIN_PANEL_ACCESS)),
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
     db_session: Session = Depends(get_session),
 ) -> list[OpenAICompatibleFinalModelResponse]:
     """Fetch available models from a generic OpenAI-compatible /v1/models endpoint."""
@@ -2035,55 +3163,76 @@ def get_openai_compatible_server_available_models(
     response_json = _get_openai_compatible_server_response(
         api_base=request.api_base, api_key=api_key
     )
+    return _catalog_backed_chat_models(
+        response_json,
+        provider=LlmProviderNames.OPENAI_COMPATIBLE,
+        source_label="OpenAI-Compatible",
+        provider_id=request.provider_id,
+        db_session=db_session,
+    )
 
+
+def _catalog_backed_chat_models(
+    response_json: dict,
+    provider: LlmProviderNames,
+    source_label: str,
+    provider_id: int | None,
+    db_session: Session,
+) -> list[OpenAICompatibleFinalModelResponse]:
+    """Map an OpenAI-shaped `/models` listing to sorted chat model configs.
+
+    The listing has no capability flags, so image and reasoning support come
+    from the model catalog. Syncs into the provider when `provider_id` is given.
+    """
     models = response_json.get("data", [])
     if not isinstance(models, list) or len(models) == 0:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
-            "No models found from your OpenAI-compatible endpoint",
+            f"No models found from your {source_label} endpoint",
         )
 
     results: list[OpenAICompatibleFinalModelResponse] = []
     for model in models:
         try:
             model_id = model.get("id", "")
-            model_name = model.get("name", model_id)
-
-            if not model_id:
+            if not model_id or is_non_chat_model(model_id):
                 continue
-
-            # Skip embedding models
-            if is_embedding_model(model_id):
-                continue
-
+            display_name = model.get("name") or model_id
             results.append(
                 OpenAICompatibleFinalModelResponse(
                     name=model_id,
-                    display_name=model_name,
+                    display_name=display_name,
                     max_input_tokens=model.get("context_length"),
-                    supports_image_input=infer_vision_support(model_id),
-                    supports_reasoning=is_reasoning_model(model_id, model_name),
+                    supports_image_input=catalog_model_supports_image_input(
+                        model_id, provider
+                    ),
+                    # The substring heuristic covers models LiteLLM doesn't know.
+                    supports_reasoning=model_is_reasoning_model(model_id, provider)
+                    or is_reasoning_model(model_id, display_name),
                 )
             )
         except Exception as e:
             logger.warning(
-                "Failed to parse OpenAI-compatible model entry",
-                extra={"error": str(e), "item": str(model)[:1000]},
+                "Failed to parse model entry",
+                extra={
+                    "source": source_label,
+                    "error": str(e),
+                    "item": str(model)[:1000],
+                },
             )
 
     if not results:
         raise OnyxError(
             OnyxErrorCode.VALIDATION_ERROR,
-            "No compatible models found from OpenAI-compatible endpoint",
+            f"No compatible models found from your {source_label} endpoint",
         )
 
     sorted_results = sorted(results, key=lambda m: m.name.lower())
 
-    # Sync new models to DB if provider_id is specified
-    if request.provider_id is not None:
+    if provider_id is not None:
         _sync_fetched_models(
             db_session=db_session,
-            provider_id=request.provider_id,
+            provider_id=provider_id,
             models=[
                 SyncModelEntry(
                     name=r.name,
@@ -2094,7 +3243,7 @@ def get_openai_compatible_server_available_models(
                 )
                 for r in sorted_results
             ],
-            source_label="OpenAI-Compatible",
+            source_label=source_label,
         )
 
     return sorted_results
@@ -2116,3 +3265,242 @@ def _get_openai_compatible_server_response(
         source_name="OpenAI-Compatible",
         api_key=api_key,
     )
+
+
+def _openrouter_decision_details(payload: object) -> list[OpenRouterModelDetails]:
+    items = payload.get("data", []) if isinstance(payload, dict) else []
+    if not isinstance(items, list):
+        return []
+
+    details: list[OpenRouterModelDetails] = []
+    for item in items:
+        try:
+            details.append(OpenRouterModelDetails.model_validate(item))
+        except ValidationError:
+            logger.warning("Skipping malformed OpenRouter decision model entry")
+    return details
+
+
+@admin_router.post("/vercel-ai-gateway/available-models")
+def get_vercel_ai_gateway_available_models(
+    request: VercelAIGatewayModelsRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[VercelAIGatewayFinalModelResponse]:
+    """Fetch available models from the Vercel AI Gateway catalog.
+
+    The catalog needs no credentials and carries richer metadata than LiteLLM's
+    static map, so it drives every field here.
+    """
+    api_base = (
+        (request.api_base or VERCEL_AI_GATEWAY_DEFAULT_API_BASE).strip().rstrip("/")
+    )
+    url = f"{api_base}/models" if api_base.endswith("/v1") else f"{api_base}/v1/models"
+
+    # On edit the form sends a masked key, so resolve the stored one.
+    api_key = _resolve_api_key(
+        request.api_key, request.provider_id, api_base, db_session
+    )
+
+    response_json = _get_openai_compatible_models_response(
+        url=url,
+        source_name="Vercel AI Gateway",
+        api_key=api_key,
+    )
+
+    models = response_json.get("data", [])
+    if not isinstance(models, list) or len(models) == 0:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "No models found in the Vercel AI Gateway catalog",
+        )
+
+    results: list[VercelAIGatewayFinalModelResponse] = []
+    for model in models:
+        try:
+            model_id = model.get("id", "")
+            model_type = model.get("type")
+            if not model_id or model_type not in {"language", "evaluation"}:
+                continue
+
+            modalities = model.get("modalities") or {}
+            input_modalities = modalities.get("input") or []
+            supported_parameters = model.get("supported_parameters") or []
+
+            results.append(
+                VercelAIGatewayFinalModelResponse(
+                    name=model_id,
+                    display_name=model.get("name") or model_id,
+                    max_input_tokens=model.get("context_window"),
+                    supports_image_input="image" in input_modalities,
+                    supports_reasoning="reasoning" in supported_parameters,
+                    supports_chat=model_type == "language",
+                    supports_decisions=model_type == "evaluation",
+                )
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to parse Vercel AI Gateway model entry",
+                extra={"error": str(e), "item": str(model)[:1000]},
+            )
+
+    if not results:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "No compatible models found in the Vercel AI Gateway catalog",
+        )
+
+    sorted_results = sorted(results, key=lambda m: m.name.lower())
+
+    if request.provider_id is not None:
+        _sync_fetched_models(
+            db_session=db_session,
+            provider_id=request.provider_id,
+            models=[
+                SyncModelEntry(
+                    name=r.name,
+                    display_name=r.display_name,
+                    max_input_tokens=r.max_input_tokens,
+                    supports_image_input=r.supports_image_input,
+                    supports_reasoning=r.supports_reasoning,
+                    supports_chat=r.supports_chat,
+                    supports_decisions=r.supports_decisions,
+                )
+                for r in sorted_results
+            ],
+            source_label="Vercel AI Gateway",
+        )
+
+    return sorted_results
+
+
+@admin_router.post("/truefoundry/available-models")
+def get_truefoundry_available_models(
+    request: OpenAICompatibleModelsRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[OpenAICompatibleFinalModelResponse]:
+    """Fetch the models a TrueFoundry token can reach. The listing is on the
+    bare base, with no `/v1`."""
+    api_key = _resolve_api_key(
+        request.api_key, request.provider_id, request.api_base, db_session
+    )
+    api_base = request.api_base.strip().rstrip("/")
+    response_json = _get_openai_compatible_models_response(
+        url=f"{api_base}/models",
+        source_name="TrueFoundry",
+        api_key=api_key,
+    )
+    return _catalog_backed_chat_models(
+        response_json,
+        provider=LlmProviderNames.TRUEFOUNDRY,
+        source_label="TrueFoundry",
+        provider_id=request.provider_id,
+        db_session=db_session,
+    )
+
+
+def _get_portkey_models_response(api_base: str, api_key: str | None = None) -> dict:
+    """Fetch models from a Portkey gateway's /v1/models endpoint.
+
+    Portkey exposes the same OpenAI-shaped /v1/models listing regardless of the
+    selected inference surface (Chat Completions, Responses, or Messages), so the
+    base may arrive as either `https://api.portkey.ai/v1` or `https://api.portkey.ai`.
+    """
+    cleaned_api_base = api_base.strip().rstrip("/")
+    if cleaned_api_base.endswith("/v1"):
+        url = f"{cleaned_api_base}/models"
+    else:
+        url = f"{cleaned_api_base}/v1/models"
+
+    return _get_openai_compatible_models_response(
+        url=url,
+        source_name="Portkey",
+        api_key=api_key,
+    )
+
+
+@admin_router.post("/portkey/available-models")
+def get_portkey_available_models(
+    request: PortkeyModelsRequest,
+    _: User = Depends(require_permission(Permission.MANAGE_LLMS)),
+    db_session: Session = Depends(get_session),
+) -> list[PortkeyFinalModelResponse]:
+    """Fetch available models from a Portkey gateway's /v1/models endpoint."""
+    api_key = _resolve_api_key(
+        request.api_key, request.provider_id, request.api_base, db_session
+    )
+
+    response_json = _get_portkey_models_response(
+        api_base=request.api_base, api_key=api_key
+    )
+
+    models = response_json.get("data", [])
+    if not isinstance(models, list) or len(models) == 0:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "No models found from your Portkey gateway",
+        )
+
+    results: list[PortkeyFinalModelResponse] = []
+    for model in models:
+        try:
+            model_id = model.get("id", "")
+            model_name = model.get("name", model_id)
+
+            if not model_id:
+                continue
+
+            # Skip non-chat models
+            if is_non_chat_model(model_id):
+                continue
+
+            results.append(
+                PortkeyFinalModelResponse(
+                    name=model_id,
+                    display_name=model_name,
+                    max_input_tokens=model.get("context_length"),
+                    supports_image_input=catalog_model_supports_image_input(
+                        model_id, LlmProviderNames.PORTKEY
+                    ),
+                    # Reasoning support from the model catalog, with the
+                    # substring heuristic covering models LiteLLM doesn't know
+                    supports_reasoning=model_is_reasoning_model(
+                        model_id, LlmProviderNames.PORTKEY
+                    )
+                    or is_reasoning_model(model_id, model_name),
+                )
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to parse Portkey model entry",
+                extra={"error": str(e), "item": str(model)[:1000]},
+            )
+
+    if not results:
+        raise OnyxError(
+            OnyxErrorCode.VALIDATION_ERROR,
+            "No compatible models found from your Portkey gateway",
+        )
+
+    sorted_results = sorted(results, key=lambda m: m.name.lower())
+
+    # Sync new models to DB if provider_id is specified
+    if request.provider_id is not None:
+        _sync_fetched_models(
+            db_session=db_session,
+            provider_id=request.provider_id,
+            models=[
+                SyncModelEntry(
+                    name=r.name,
+                    display_name=r.display_name,
+                    max_input_tokens=r.max_input_tokens,
+                    supports_image_input=r.supports_image_input,
+                    supports_reasoning=r.supports_reasoning,
+                )
+                for r in sorted_results
+            ],
+            source_label="Portkey",
+        )
+
+    return sorted_results

@@ -1,9 +1,9 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { useSWRConfig } from "swr";
 import { useFormikContext } from "formik";
-import { InputDivider } from "@opal/layouts";
-import { markdown } from "@opal/utils";
+import { InputDivider, toast } from "@opal/layouts";
 import {
   LLMProviderFormProps,
   LLMProviderName,
@@ -13,21 +13,19 @@ import {
   useInitialValues,
   buildValidationSchema,
   BaseLLMFormValues as BaseLLMModalValues,
-  mergeFetchedModelConfigurations,
 } from "@/sections/modals/languageModels/utils";
 import { submitProvider } from "@/sections/modals/languageModels/svc";
 import { LLMProviderConfiguredSource } from "@/lib/analytics/utils";
 import {
   APIKeyField,
   APIBaseField,
-  CONTAINERIZED_HOST_NOTE,
   ModelSelectionField,
   DisplayNameField,
   ModelAccessField,
   ModalWrapper,
+  useApiBaseSubDescription,
 } from "@/sections/modals/languageModels/shared";
 import { fetchModels } from "@/lib/languageModels/svc";
-import { toast } from "@/hooks/useToast";
 import { refreshLlmProviderCaches } from "@/lib/languageModels/cache";
 import { useSettings } from "@/lib/settings/hooks";
 
@@ -47,49 +45,45 @@ function LMStudioModalInternals({
   existingLlmProvider,
   isOnboarding,
 }: LMStudioModalInternalsProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const formikProps = useFormikContext<LMStudioModalValues>();
-  const settings = useSettings();
+  const apiBaseSubDescription = useApiBaseSubDescription(
+    t("lmStudio.apiBaseField.description")
+  );
 
-  const isFetchDisabled = !formikProps.values.api_base;
+  // The API key is optional.
+  const canFetch = !!formikProps.values.api_base;
 
-  const handleFetchModels = async () => {
+  const handleFetchModels = async (signal: AbortSignal) => {
     const apiKey = formikProps.values.custom_config?.LM_STUDIO_API_KEY;
     const initialApiKey = existingLlmProvider?.custom_config?.LM_STUDIO_API_KEY;
-    const data = await fetchModels(LLMProviderName.LM_STUDIO, {
-      api_base: formikProps.values.api_base,
-      custom_config: apiKey ? { LM_STUDIO_API_KEY: apiKey } : {},
-      api_key_changed: apiKey !== initialApiKey,
-      id: existingLlmProvider?.id ?? undefined,
-    });
+    const data = await fetchModels(
+      LLMProviderName.LM_STUDIO,
+      {
+        api_base: formikProps.values.api_base,
+        custom_config: apiKey ? { LM_STUDIO_API_KEY: apiKey } : {},
+        api_key_changed: apiKey !== initialApiKey,
+        id: existingLlmProvider?.id ?? undefined,
+      },
+      signal
+    );
     if (data.error) {
       throw new Error(data.error);
     }
-    formikProps.setFieldValue(
-      "model_configurations",
-      mergeFetchedModelConfigurations(
-        data.models,
-        formikProps.values.model_configurations
-      )
-    );
+    return data.models;
   };
 
   return (
     <>
       <APIBaseField
-        subDescription={
-          settings.is_containerized
-            ? markdown(
-                `The base URL for your LM Studio server. ${CONTAINERIZED_HOST_NOTE}`
-              )
-            : "The base URL for your LM Studio server."
-        }
-        placeholder="Your LM Studio API base URL"
+        subDescription={apiBaseSubDescription}
+        placeholder={t("lmStudio.apiBaseField.placeholder")}
       />
 
       <APIKeyField
         name="custom_config.LM_STUDIO_API_KEY"
         optional
-        subDescription="Optional API key if your LM Studio server requires authentication."
+        subDescription={t("lmStudio.apiKeyField.description")}
       />
 
       {!isOnboarding && (
@@ -102,7 +96,7 @@ function LMStudioModalInternals({
       <InputDivider />
       <ModelSelectionField
         shouldShowAutoUpdateToggle={false}
-        onRefetch={isFetchDisabled ? undefined : handleFetchModels}
+        onRefetch={canFetch ? handleFetchModels : undefined}
       />
 
       {!isOnboarding && (
@@ -123,6 +117,7 @@ export default function LMStudioModal({
   onSuccess,
   analyticsSource,
 }: LLMProviderFormProps) {
+  const t = useTranslations("admin.languageModels.modals");
   const isOnboarding = variant === "onboarding";
   const { mutate } = useSWRConfig();
   const settings = useSettings();
@@ -142,9 +137,9 @@ export default function LMStudioModal({
     custom_config: {
       LM_STUDIO_API_KEY: existingLlmProvider?.custom_config?.LM_STUDIO_API_KEY,
     },
-  } as LMStudioModalValues;
+  };
 
-  const validationSchema = buildValidationSchema(isOnboarding, {
+  const validationSchema = buildValidationSchema(t, isOnboarding, {
     apiBase: true,
   });
 
@@ -169,6 +164,7 @@ export default function LMStudioModal({
         };
 
         await submitProvider({
+          t,
           analyticsSource:
             analyticsSource ??
             (isOnboarding
@@ -187,11 +183,6 @@ export default function LMStudioModal({
               await onSuccess();
             } else {
               await refreshLlmProviderCaches(mutate);
-              toast.success(
-                existingLlmProvider
-                  ? "Provider updated successfully!"
-                  : "Provider enabled successfully!"
-              );
             }
           },
         });
